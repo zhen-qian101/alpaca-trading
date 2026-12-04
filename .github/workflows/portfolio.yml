@@ -179,7 +179,7 @@ jobs:
       # checks the two agree). The install's --before applies to it as well,
       # so it must be at least 7 days old; pnpm's minimumReleaseAge
       # (apps/portfolio/pnpm-workspace.yaml) refuses to lock a younger one.
-      WRANGLER_VERSION: "4.165.0"
+      WRANGLER_VERSION: "4.168.0"
       WRANGLER_SEND_METRICS: "false"
     steps:
       # Secrets cannot appear in `if:`, so their presence is read here first.
