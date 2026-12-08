@@ -12,7 +12,7 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "alpaca-dashboard",
 	"main": "worker/index.ts",
-	"compatibility_date": "2026-11-23",
+	"compatibility_date": "2026-12-08",
 
 	// Served on *.workers.dev, behind Cloudflare Access (configured on the
 	// account, not here). Preview URLs are a second public hostname per version
@@ -46,7 +46,15 @@
 	// come from apps/dashboard/.dev.vars (gitignored) for local development.
 
 	"observability": {
-		"enabled": true
+		"enabled": true,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1
+		},
+		"traces": {
+			"enabled": true,
+			"head_sampling_rate": 0.1
+		}
 	},
 	"upload_source_maps": true
 }

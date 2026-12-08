@@ -67,8 +67,7 @@ async function dispatch(request: Request, env: Env, url: URL, identity: string |
       if (!isRead(method)) return methodNotAllowed(READ_METHODS)
       return method === 'HEAD' ? withoutBody(await getSnapshot(env)) : getSnapshot(env)
     case '/api/chart':
-      if (!isRead(method)) return methodNotAllowed(READ_METHODS)
-      return method === 'HEAD' ? withoutBody(await getChart(env, url)) : getChart(env, url)
+      return isRead(method) ? getChart(request, env, url) : methodNotAllowed(READ_METHODS)
     case '/api/look/asset':
       return isRead(method) ? getLookAsset(request, env, url) : methodNotAllowed(READ_METHODS)
     case '/api/look/approve':
@@ -85,8 +84,14 @@ export default {
     try {
       response = await route(request, env)
     } catch (err) {
-      // Class and code only: never the message, the request or its headers.
-      console.error(`worker: unhandled error on ${request.method} (${describeError(err)})`)
+      // Structured JSON log with class/code only: never message, request, or headers.
+      console.error(
+        JSON.stringify({
+          event: 'worker_unhandled_error',
+          method: request.method,
+          error: describeError(err),
+        }),
+      )
       response = apiError(500, 'internal error')
     }
     applySecurityHeaders(response.headers)

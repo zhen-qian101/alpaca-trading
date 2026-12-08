@@ -5,3 +5,7 @@
 allowBuilds:
   esbuild: true
   workerd: true
+
+# Supply-chain delay: only releases at least 7 days old (10080 minutes), matching
+# apps/portfolio and .github/dependabot.yml.
+minimumReleaseAge: 10080

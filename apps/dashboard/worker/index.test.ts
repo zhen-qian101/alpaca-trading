@@ -142,12 +142,33 @@ describe('GET /api/snapshot', () => {
 })
 
 describe('GET /api/chart', () => {
-  it('returns chart/<KEY>.json unchanged', async () => {
+  it('returns chart/<KEY>.json unchanged with an ETag', async () => {
     const res = await authed('/api/chart?symbol=ACME')
     expect(res.status).toBe(200)
     expectApiJson(res)
+    expect(res.headers.get('ETag')).toMatch(/^"[0-9a-f]+"$/)
     expect(await res.json()).toEqual(acmeJson)
     expect(readKeys()).toEqual(['get chart/ACME.json'])
+  })
+
+  it('answers 304 to a matching If-None-Match while keeping Cache-Control: no-store', async () => {
+    const first = await authed('/api/chart?symbol=ACME')
+    const etag = first.headers.get('ETag') ?? ''
+    const res = await authed('/api/chart?symbol=ACME', { headers: { 'If-None-Match': etag } })
+    expect(res.status).toBe(304)
+    expectApiJson(res)
+    expect(res.headers.get('ETag')).toBe(etag)
+    expect(await res.text()).toBe('')
+  })
+
+  it('serves HEAD /api/chart via R2 head() without downloading the body', async () => {
+    const res = await authed('/api/chart?symbol=ACME', { method: 'HEAD' })
+    expect(res.status).toBe(200)
+    expectApiJson(res)
+    expect(res.headers.get('ETag')).toMatch(/^"[0-9a-f]+"$/)
+    expect(Number(res.headers.get('Content-Length'))).toBeGreaterThan(0)
+    expect(await res.text()).toBe('')
+    expect(readKeys()).toEqual(['head chart/ACME.json'])
   })
 
   it('maps a crypto symbol to its "-" key, encoded or not', async () => {
@@ -311,5 +332,6 @@ describe('routing and hardening', () => {
     expect(text).not.toContain(secret)
     expect(errors).toHaveLength(1)
     expect(errors[0]).not.toContain(secret)
+    expect(JSON.parse(errors[0]!)).toMatchObject({ event: 'worker_unhandled_error', method: 'GET' })
   })
 })
