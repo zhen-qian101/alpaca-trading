@@ -112,7 +112,7 @@ export function OverviewPage() {
         <>
           <p className="lede">
             A program on a home computer trades a simulated brokerage account through Alpaca’s paper-trading API.
-            Rule-based strategies decide when to buy and sell on hourly bars, and a Claude research job decides,
+            Rule-based strategies decide when to buy and sell on hourly bars, and a Gemini research job decides,
             several times a day, which symbols they may buy. Each weekday evening a local GPU renders a short,
             AI-generated video recap of the day (see Recaps).
           </p>

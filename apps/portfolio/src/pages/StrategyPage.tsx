@@ -417,7 +417,7 @@ function Research() {
       <h2 id={headingId}>Research: which symbols, in what order</h2>
       <div className="prose">
         <p>
-          Five times each weekday, at 9:15, 10:00, 12:30, 15:00 and 18:00 New York time, a headless Claude Code session
+          Five times each weekday, at 9:15, 10:00, 12:30, 15:00 and 18:00 New York time, a headless Gemini / Antigravity CLI session
           reads market data and news and writes a decisions file: a watchlist, a bias (long, flat or short) and a
           priority for each symbol. The first run of the day can add and drop symbols; the others re-rank the list.
         </p>

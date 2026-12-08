@@ -313,7 +313,8 @@ def _image_type(data: bytes) -> str | None:
 # secrets never reach a log line or the snapshot's error strings
 # --------------------------------------------------------------------------
 _SECRET_ENV_NAMES = ("ALPACA_KEY", "ALPACA_SECRET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
-                     "DASHBOARD_TOKEN", "WEBHOOK_SECRET", "TWS_PASSWORD", "ANTHROPIC_API_KEY")
+                     "DASHBOARD_TOKEN", "WEBHOOK_SECRET", "TWS_PASSWORD",
+                     "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|key|secret|signature|sig|apikey|access_token|x-amz-[a-z-]+)=)[^&\s\"'<>]*")
 _HEADER_SECRET_RE = re.compile(

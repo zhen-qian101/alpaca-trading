@@ -1,6 +1,6 @@
 """CLI: load decisions/decisions.json, clamp to hard ceilings, write it back.
 
-Run after the Claude harness writes the file:
+Run after the Antigravity / Gemini research harness writes the file:
     .venv/bin/python -m agent.validate_decisions [--watchlist AAPL,MSFT]
 """
 from __future__ import annotations

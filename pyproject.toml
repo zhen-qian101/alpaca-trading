@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "alpaca-trading-system"
 version = "0.1.0"
-description = "Self-hosted signal engine → relay library → Alpaca (paper) quant system with a Claude decision/research layer."
+description = "Self-hosted signal engine → relay library → Alpaca (paper) quant system with a Gemini / Antigravity decision/research layer."
 requires-python = ">=3.11"
 # Core: what relay/, sigengine/ and web/ import directly. pandas/numpy are core,
 # not backtest-only, because relay/bars_db.py (the live bar cache) uses them.

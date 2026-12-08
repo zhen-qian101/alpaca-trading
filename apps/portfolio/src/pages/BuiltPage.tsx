@@ -19,7 +19,7 @@ const BW = 100
 const GAP_MID = (A + AW + B) / 2
 
 const BOXES: Box[] = [
-  { x: A, y: 44, w: AW, title: 'Claude research', sub: 'five runs each weekday' },
+  { x: A, y: 44, w: AW, title: 'Gemini research', sub: 'five runs each weekday' },
   { x: A, y: 140, w: AW, title: 'decisions.json', sub: 'watchlist, bias, priority' },
   { x: A, y: 236, w: AW, title: 'Signal engine', sub: 'strategies, hourly bars' },
   { x: A, y: 332, w: AW, title: 'Relay', sub: 'risk gate, rotation' },
@@ -75,7 +75,7 @@ function Diagram() {
     <svg className="diagram" viewBox="0 0 360 700" role="img" aria-labelledby={`${titleId} ${descId}`}>
       <title id={titleId}>How the system fits together</title>
       <desc id={descId}>
-        On the home computer, Claude research reads market news and writes decisions.json. The signal engine reads bar
+        On the home computer, Gemini research reads market news and writes decisions.json. The signal engine reads bar
         data and passes signals to the relay, which checks each order against decisions.json and sends it to Alpaca’s
         paper API. In the evening the recap renderer makes an AI-generated video from research’s summary of the day,
         the account’s figures and trade journal, and a screenshot of the live dashboard, and uploads it to YouTube. The
@@ -143,7 +143,7 @@ export function BuiltPage() {
           <div className="prose">
             <ol className="list-decimal pl-5">
               <li>
-                <strong>Research</strong> runs as a headless Claude Code session on a schedule. It reads market data
+                <strong>Research</strong> runs as a headless Gemini / Antigravity CLI session on a schedule. It reads market data
                 and news, and writes <code>decisions.json</code>: which symbols may be bought, and in what order.
               </li>
               <li>
@@ -227,7 +227,7 @@ export function BuiltPage() {
           <div>
             <dt>Research</dt>
             <dd>
-              Claude Code run headless on cron, with Alpaca’s MCP server for market data and news (data tools only, no
+              Antigravity / Gemini CLI run headless on cron, with Alpaca’s MCP server for market data and news (data tools only, no
               trading tools) and web search.
             </dd>
           </div>

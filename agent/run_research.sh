@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Run the daily research/decision step using the Claude Code HARNESS (no API key
-# needed — uses your `claude` CLI auth). Claude web-searches the watchlist and
+# Run the daily research/decision step using the Antigravity / Gemini CLI
+# harness (`agy -p`, no API key needed when signed in via `agy` OAuth; optional
+# `AGENT_HARNESS=claude` rollback). The agent web-searches the watchlist and
 # writes decisions/decisions.json; then we clamp it to hard ceilings.
 #
 # Usage:
 #   ./agent/run_research.sh GOOG,NVDA,MSFT,AMZN,TSLA,AAPL,META,SOXL,TQQQ
-#   ./agent/run_research.sh            # default 9-symbol watchlist
+#   ./agent/run_research.sh            # default watchlist
 #
 # Cron (daily, ~15 min before US market open = 09:30 ET):
-#   14 13 * * 1-5  cd <repo> && ./agent/run_research.sh >> agent/research.log 2>&1
-#   (13:14 UTC == 09:14 ET during EDT)
+#   15 * * * * cd <repo> && ./cron/at_et.sh 09:15 1-5 ./agent/run_research.sh >> agent/research.log 2>&1
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=agent/lib_agent.sh
+source agent/lib_agent.sh
 
 WATCHLIST="${1:-GOOG,NVDA,MSFT,AMZN,TSLA,AAPL,META,SOXL,TQQQ,ORCL}"
 DATE="$(date -u +%F)"
@@ -38,46 +40,40 @@ PROMPT="$(sed -e "s|{{WATCHLIST}}|${WATCHLIST}|g" -e "s|{{DATE}}|${DATE}|g" \
   || echo "WARN: price precompute failed — agent must source prices itself; keep extended-hours numbers qualitative"
 
 echo "[$(date -u +%FT%TZ)] running research for ${WATCHLIST}"
-# Headless Claude Code: allow research + write tools; acceptEdits auto-approves
-# the Write of decisions/decisions.json within the project. The Alpaca MCP tools
-# (registered at user scope) are listed so Claude can pull structured market
-# data; if the MCP isn't loaded, Claude falls back to WebSearch.
+# Headless Antigravity / Gemini CLI (`agy -p`): allow web research, workspace
+# read/write (`decisions/decisions.json`), and only the explicit read-only
+# Alpaca MCP market-data/news tools (registered globally in
+# ~/.gemini/config/mcp_config.json).
 #
-# Bash is deliberately NOT allowed: this agent runs unattended on cron and sets
-# the priorities that govern rotation, i.e. what the account holds — arbitrary
-# shell is too large a blast radius for that. agent/live_state.py exists so it
-# does not need shell to get the numbers.
+# Shell execution (`command(*)`) is deliberately DENIED: this agent runs
+# unattended on cron and sets the priorities that govern rotation, i.e. what the
+# account holds — arbitrary shell is too large a blast radius for that.
+# agent/live_state.py exists so it does not need shell to get the numbers.
 DECISION_FILE="decisions/decisions.json"
 BEFORE_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
+MCP_TOOLS="get_stock_snapshot,get_stock_bars,get_crypto_snapshot,get_crypto_bars,get_news,get_market_movers,get_most_active_stocks"
 
 # `|| true` via AGENT_STATUS is load-bearing: `set -e` would otherwise abort the
 # script the instant the agent errors, skipping the post-condition check below —
 # which is exactly the silent failure it exists to catch.
 AGENT_STATUS=0
-claude -p "${PROMPT}" \
-  --allowed-tools WebSearch WebFetch Read Write \
-    mcp__alpaca__get_stock_snapshot \
-    mcp__alpaca__get_stock_bars \
-    mcp__alpaca__get_crypto_snapshot \
-    mcp__alpaca__get_crypto_bars \
-    mcp__alpaca__get_news \
-    mcp__alpaca__get_market_movers \
-    mcp__alpaca__get_most_active_stocks \
-  --permission-mode acceptEdits \
-  --output-format text || AGENT_STATUS=$?
+run_agent_headless \
+  --mode research \
+  --prompt "${PROMPT}" \
+  --allow-mcp "${MCP_TOOLS}" || AGENT_STATUS=$?
 
 # --- post-condition: did the agent actually refresh the live decision file? ---
 # This run sets the day's bias/priority/contingencies, and relay/risk_filter.py
 # reads them on every signal to decide whether a live buy is allowed. Before
-# 2026-08-19 a failed `claude -p` just aborted the script, leaving decisions.json
+# 2026-08-19 a failed headless run just aborted the script, leaving decisions.json
 # holding YESTERDAY's permissions with nothing to say so.
 AFTER_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 if [ "$AFTER_MTIME" = "$BEFORE_MTIME" ]; then
-  echo "WARN: ${DECISION_FILE} was not rewritten (agent exited ${AGENT_STATUS}) — retrying once"
-  claude -p "${PROMPT}" \
-    --allowed-tools WebSearch WebFetch Read Write \
-    --permission-mode acceptEdits \
-    --output-format text || true
+  echo "WARN: ${DECISION_FILE} was not rewritten (agent exited ${AGENT_STATUS}) — retrying once without MCP"
+  run_agent_headless \
+    --mode research \
+    --prompt "${PROMPT}" \
+    --no-mcp || true
   AFTER_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 fi
 if [ "$AFTER_MTIME" = "$BEFORE_MTIME" ]; then

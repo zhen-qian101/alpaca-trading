@@ -57,7 +57,7 @@ unavoidable manual step: tap "approve" on your phone once a week, at a time
 you choose). See the comments in `deploy/ibc.ini` for the exact mechanism and
 how to set `ColdRestartTime` correctly for your timezone.
 
-## Scheduling the Claude agents
+## Scheduling the Gemini / Antigravity research agents
 
 The research/review agents are independent of the engine and run from cron.
 Every line goes through `cron/at_et.sh`, so it fires at New York wall-clock
@@ -67,7 +67,7 @@ time whatever the machine's own time zone (the schedule is the main README's
 0 * * * *  cd <repo> && ./cron/at_et.sh 10:00 1-5 ./agent/run_research_intraday.sh >> agent/research_intraday.log 2>&1
 ```
 Install the backtest + IBKR extras in the venv too (`pip install -e ".[backtest,ibkr,dev]"`);
-the agents themselves run through the `claude -p` CLI and need no Python extra.
+the agents themselves run through the `agy -p` Antigravity CLI (`agent/lib_agent.sh`) and need no Python extra.
 
 ## Monitoring
 
