@@ -50,6 +50,7 @@ Offline video pipeline:
 6. **Git workflow (clean public repo).**
    - `main` is branch-protected (linear history, PR required, green `Python tests + lint` and `Secret scan (gitleaks)` checks, squash/rebase merge).
    - Always create a feature branch off `origin/main`, never force-push `main`, and commit using the repository's configured no-reply email.
+   - Attribute Gemini/Antigravity-assisted commits (and squash-merge commit bodies) with `Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>`.
 
 ## Key Commands
 
