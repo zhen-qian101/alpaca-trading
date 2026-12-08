@@ -320,16 +320,16 @@ let currentSymbol = null;
 function buildCharts() {
   const PRICE_SCALE_WIDTH = 80; // pin all panes to one plot width so they align
   const common = {
-    layout: { background: { type: 'solid', color: '#0b0e14' }, textColor: '#7c889c', fontFamily: "'JBMono', ui-monospace, monospace", fontSize: 11 },
-    grid: { vertLines: { color: 'rgba(35,40,56,0.6)' }, horzLines: { color: 'rgba(35,40,56,0.6)' } },
+    layout: { background: { type: 'solid', color: '#0e0e11' }, textColor: '#8b8d98', fontFamily: "'JBMono', ui-monospace, monospace", fontSize: 11 },
+    grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(255,255,255,0.045)' } },
     // autoScale is on by default and rescales to whatever is in view as you pan
     // or zoom; the margins stop the candles touching the pane edges.
     rightPriceScale: {
-      borderColor: '#232838', minimumWidth: PRICE_SCALE_WIDTH,
-      autoScale: true, scaleMargins: { top: 0.12, bottom: 0.12 },
+      borderVisible: false, minimumWidth: PRICE_SCALE_WIDTH,
+      autoScale: true, scaleMargins: { top: 0.16, bottom: 0.12 },
     },
-    timeScale: { borderColor: '#232838', timeVisible: true, secondsVisible: false },
-    crosshair: { vertLine: { color: '#4d5568', labelBackgroundColor: '#171c28' }, horzLine: { color: '#4d5568', labelBackgroundColor: '#171c28' } },
+    timeScale: { borderColor: 'rgba(255,255,255,0.08)', timeVisible: true, secondsVisible: false },
+    crosshair: { vertLine: { color: '#52525b', labelBackgroundColor: '#17171b' }, horzLine: { color: '#52525b', labelBackgroundColor: '#17171b' } },
     autoSize: true,
   };
   const price = LightweightCharts.createChart($('chartPrice'), common);
@@ -339,9 +339,9 @@ function buildCharts() {
   const c = {
     price, rsi, macd,
     candles: price.addCandlestickSeries({
-      upColor: '#34b892', downColor: '#e2596b',
-      borderUpColor: '#34b892', borderDownColor: '#e2596b',
-      wickUpColor: '#2a8f73', wickDownColor: '#b8465a',
+      upColor: '#34d399', downColor: '#f87171',
+      borderUpColor: '#34d399', borderDownColor: '#f87171',
+      wickUpColor: '#22a577', wickDownColor: '#d45a5a',
     }),
     // The Bollinger bands are drawn but EXCLUDED from autoscale
     // (autoscaleInfoProvider -> null). With a 100-200 bar BB length the bands
@@ -349,15 +349,15 @@ function buildCharts() {
     // ~225-260 while the candles lived in 245-250 — squashing the candles into a
     // thin band. Now the price scale fits the candles, and a band simply clips
     // off-pane on the stretches where it is that far away.
-    bbU: price.addLineSeries({ color: '#7b8fff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => null }),
-    bbB: price.addLineSeries({ color: '#4d5568', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => null }),
-    bbL: price.addLineSeries({ color: '#7b8fff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => null }),
-    rsiS: rsi.addLineSeries({ color: '#f2a93b', lineWidth: 2, lastValueVisible: false }),
+    bbU: price.addLineSeries({ color: '#93c5fd', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => null }),
+    bbB: price.addLineSeries({ color: '#52525b', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => null }),
+    bbL: price.addLineSeries({ color: '#93c5fd', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => null }),
+    rsiS: rsi.addLineSeries({ color: '#fbbf24', lineWidth: 1.5, lastValueVisible: false }),
     macdS: macd.addHistogramSeries({ lastValueVisible: false }),
     all: [price, rsi, macd],
   };
-  c.rsiS.createPriceLine({ price: 50, color: '#4d5568', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: '50' });
-  c.macdS.createPriceLine({ price: 0, color: '#4d5568', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: false });
+  c.rsiS.createPriceLine({ price: 50, color: '#52525b', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: '50' });
+  c.macdS.createPriceLine({ price: 0, color: '#52525b', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: false });
 
   // Keep the three panes panned/zoomed together.
   let syncing = false;
@@ -435,7 +435,7 @@ async function loadChart(symbol) {
   charts.bbL.setData(s.bbLower || []);
   charts.rsiS.setData(s.rsi || []);
   charts.macdS.setData((s.macdHist || []).map((p) => ({
-    time: p.time, value: p.value, color: p.value >= 0 ? '#34b892' : '#e2596b',
+    time: p.time, value: p.value, color: p.value >= 0 ? '#34d399' : '#f87171',
   })));
   charts.candles.setMarkers(s.markers || []);
 
