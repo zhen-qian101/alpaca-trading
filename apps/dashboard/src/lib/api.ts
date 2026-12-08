@@ -78,6 +78,30 @@ export interface ApiRequest {
   /** JSON-serialisable body; sets Content-Type and the CSRF header. */
   json?: unknown
   signal?: AbortSignal
+  /**
+   * Opt-in in-memory ETag revalidation for GET endpoints that return an ETag
+   * header (e.g. /api/chart, /media/history.json). Sends If-None-Match from a
+   * page-scoped Map (never persisted to disk; fetch stays cache:'no-store')
+   * and returns the previous object reference on HTTP 304.
+   */
+  revalidate?: boolean
+}
+
+const MAX_ETAG_ENTRIES = 32
+const etagCache = new Map<string, { etag: string; data: unknown }>()
+
+/** Clear the in-memory ETag cache (used on sign-out and in tests). */
+export function clearEtagCache(): void {
+  etagCache.clear()
+}
+
+function rememberEtag(path: string, etag: string, data: unknown): void {
+  etagCache.delete(path)
+  etagCache.set(path, { etag, data })
+  if (etagCache.size > MAX_ETAG_ENTRIES) {
+    const oldest = etagCache.keys().next().value
+    if (oldest !== undefined) etagCache.delete(oldest)
+  }
 }
 
 /**
@@ -85,6 +109,7 @@ export interface ApiRequest {
  * with AuthError / HttpError / NetworkError.
  */
 export async function apiFetch<T>(path: string, request: ApiRequest = {}): Promise<T> {
+  const method = request.method ?? (request.json === undefined ? 'GET' : 'POST')
   const headers: Record<string, string> = { Accept: 'application/json' }
   let body: string | undefined
   if (request.json !== undefined) {
@@ -93,10 +118,15 @@ export async function apiFetch<T>(path: string, request: ApiRequest = {}): Promi
     body = JSON.stringify(request.json)
   }
 
+  const cached = request.revalidate && method === 'GET' ? etagCache.get(path) : undefined
+  if (cached) {
+    headers['If-None-Match'] = cached.etag
+  }
+
   let response: Response
   try {
     response = await fetch(path, {
-      method: request.method ?? (body === undefined ? 'GET' : 'POST'),
+      method,
       headers,
       body,
       credentials: 'same-origin',
@@ -112,17 +142,31 @@ export async function apiFetch<T>(path: string, request: ApiRequest = {}): Promi
     throw new NetworkError(error instanceof Error ? error.message : String(error))
   }
 
+  if (response.status === 304 && cached) {
+    const nextEtag = response.headers.get('ETag')
+    if (nextEtag) rememberEtag(path, nextEtag, cached.data)
+    return cached.data as T
+  }
+
   const redirected =
-    response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)
+    response.type === 'opaqueredirect' ||
+    (response.status >= 300 && response.status < 400 && response.status !== 304)
   if (redirected || response.status === 401 || response.status === 403) {
+    etagCache.clear()
     throw new AuthError(response.status)
   }
   if (!response.ok) {
     throw new HttpError(response.status, await errorMessage(response))
   }
+  let parsed: T
   try {
-    return (await response.json()) as T
+    parsed = (await response.json()) as T
   } catch {
     throw new NetworkError(`${path} did not return JSON`)
   }
+  if (request.revalidate && method === 'GET') {
+    const etag = response.headers.get('ETag')
+    if (etag) rememberEtag(path, etag, parsed)
+  }
+  return parsed
 }

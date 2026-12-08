@@ -58,7 +58,7 @@ export function resolveRange(range: ByteRange, size: number): ResolvedRange | nu
 }
 
 /** Strip W/ and quotes: the opaque tag R2 compares on. */
-function opaqueTag(tag: string): string {
+export function opaqueTag(tag: string): string {
   return tag.trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1')
 }
 
@@ -77,7 +77,7 @@ function ifRangeHolds(header: string, obj: R2Object): boolean {
 }
 
 /** R2 answers a failed `onlyIf` with the object's metadata and no body. */
-function hasBody(obj: R2Object | R2ObjectBody): obj is R2ObjectBody {
+export function hasBody(obj: R2Object | R2ObjectBody): obj is R2ObjectBody {
   return 'body' in obj
 }
 

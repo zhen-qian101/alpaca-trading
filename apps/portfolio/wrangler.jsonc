@@ -15,7 +15,7 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "alpaca-portfolio",
-	"compatibility_date": "2026-11-23",
+	"compatibility_date": "2026-12-08",
 
 	"workers_dev": true,
 	// One public hostname is enough; per-version preview URLs would add more.

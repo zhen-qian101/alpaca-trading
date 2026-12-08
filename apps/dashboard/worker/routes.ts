@@ -13,7 +13,7 @@ import {
 } from '../src/contract.ts'
 import { dayNumber, inApprovalWindow, isoUtc } from './dates.ts'
 import { apiError, apiJsonHeaders, DATA_CSP, json } from './http.ts'
-import { serveObject } from './objects.ts'
+import { hasBody, noneMatchHits, opaqueTag, serveObject } from './objects.ts'
 import { isLookAssetKind, isSymbol, mediaTarget, singleParam } from './validate.ts'
 
 /** The approve body is two fields; anything near this size is not one. */
@@ -58,10 +58,12 @@ async function readApproval(bucket: R2Bucket, date: IsoDate): Promise<ApprovalRe
   if (!obj) return null
   try {
     const request = asApprovalRequest(JSON.parse(await obj.text()), date)
-    if (request === null) console.warn(`approvals/${date}.json does not match the contract; ignored`)
+    if (request === null) {
+      console.warn(JSON.stringify({ event: 'approval_ignored', date, reason: 'contract_mismatch' }))
+    }
     return request
   } catch {
-    console.warn(`approvals/${date}.json is not valid JSON; ignored`)
+    console.warn(JSON.stringify({ event: 'approval_ignored', date, reason: 'invalid_json' }))
     return null
   }
 }
@@ -84,13 +86,45 @@ export async function getSnapshot(env: Env): Promise<Response> {
   return json({ ...snapshot, approval_request })
 }
 
-/** GET /api/chart?symbol=SYM: chart/<chartKey(SYM)>.json, passed through unparsed. */
-export async function getChart(env: Env, url: URL): Promise<Response> {
+/**
+ * GET|HEAD /api/chart?symbol=SYM: chart/<chartKey(SYM)>.json, passed through
+ * unparsed. Supports ETag / If-None-Match (pushed down to R2 so unchanged
+ * 60-second polls avoid reading the body) while keeping `Cache-Control: no-store`
+ * so private market/account overlays never touch browser disk cache.
+ */
+export async function getChart(request: Request, env: Env, url: URL): Promise<Response> {
   const symbol = singleParam(url.searchParams, 'symbol')
   if (!isSymbol(symbol)) return apiError(400, 'symbol must be one trading symbol, e.g. AAPL or BTC/USD')
-  const obj = await env.DATA.get(R2_KEYS.chart(symbol))
+  const key = R2_KEYS.chart(symbol)
+  const ifNoneMatch = request.headers.get('If-None-Match')
+
+  if (request.method === 'HEAD') {
+    const meta = await env.DATA.head(key)
+    if (!meta) return apiError(404, 'no chart has been published for this symbol')
+    const headers = apiJsonHeaders({ ETag: meta.httpEtag })
+    if (ifNoneMatch && noneMatchHits(ifNoneMatch, meta.httpEtag)) {
+      return new Response(null, { status: 304, headers })
+    }
+    headers.set('Content-Length', String(meta.size))
+    return new Response(null, { status: 200, headers })
+  }
+
+  const tags = ifNoneMatch?.split(',').map((t) => t.trim()).filter(Boolean) ?? []
+  const pushDown = tags.length === 1 && tags[0] !== '*' ? opaqueTag(tags[0]) : null
+  const obj = pushDown
+    ? await env.DATA.get(key, { onlyIf: { etagDoesNotMatch: pushDown } })
+    : await env.DATA.get(key)
   if (!obj) return apiError(404, 'no chart has been published for this symbol')
-  return new Response(obj.body, { status: 200, headers: apiJsonHeaders() })
+  const headers = apiJsonHeaders({ ETag: obj.httpEtag })
+  if (!hasBody(obj)) {
+    return new Response(null, { status: 304, headers })
+  }
+  if (ifNoneMatch && noneMatchHits(ifNoneMatch, obj.httpEtag)) {
+    await obj.body.cancel()
+    return new Response(null, { status: 304, headers })
+  }
+  headers.set('Content-Length', String(obj.size))
+  return new Response(obj.body, { status: 200, headers })
 }
 
 /** GET|HEAD /api/look/asset?date=YYYY-MM-DD&kind=plate|keyframe */

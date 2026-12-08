@@ -26,23 +26,26 @@ export function useSnapshot() {
   })
 }
 
-/** GET /api/chart?symbol=SYM every 60 s while the tab is visible. */
+/** GET /api/chart?symbol=SYM every 60 s while the tab is visible (304 on unchanged ETag). */
 export function useChart(symbol: string | null) {
   return useQuery({
     queryKey: queryKeys.chart(symbol ?? ''),
     queryFn: ({ signal }) =>
-      apiFetch<ChartResponse>(`/api/chart?symbol=${encodeURIComponent(symbol ?? '')}`, { signal }),
+      apiFetch<ChartResponse>(`/api/chart?symbol=${encodeURIComponent(symbol ?? '')}`, {
+        signal,
+        revalidate: true,
+      }),
     enabled: symbol !== null,
     refetchInterval: FRESHNESS.chartPollMs,
     staleTime: FRESHNESS.chartPollMs / 2,
   })
 }
 
-/** GET /media/history.json. Editions change a few times a day. */
+/** GET /media/history.json (304 on unchanged ETag). Editions change a few times a day. */
 export function useHistory() {
   return useQuery({
     queryKey: queryKeys.history,
-    queryFn: ({ signal }) => apiFetch<History>('/media/history.json', { signal }),
+    queryFn: ({ signal }) => apiFetch<History>('/media/history.json', { signal, revalidate: true }),
     refetchInterval: 5 * 60_000,
     staleTime: 60_000,
   })
