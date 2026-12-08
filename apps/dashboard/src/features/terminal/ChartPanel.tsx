@@ -28,18 +28,18 @@ function ZoneToggle() {
 
 function SignalsList({ data }: { data: SymbolChart }) {
   const { zone } = usePrefs()
-  if (data.markers.length === 0) return <p className="m-0 px-3.5 py-2 text-xs text-muted">No signals or fills on this window.</p>
+  if (data.markers.length === 0) return <p className="m-0 px-5 py-2.5 text-xs text-muted">No signals or fills on this window.</p>
   const markers = [...data.markers].reverse()
   return (
     <details className="disclosure border-t border-rule">
       <summary>
         Markers on this chart <span className="mono text-xs font-normal text-muted">({data.markers.length})</span>
       </summary>
-      <ul className="m-0 max-h-60 list-none overflow-y-auto px-3.5 pb-3 text-[0.8125rem]">
+      <ul className="m-0 max-h-60 list-none overflow-y-auto px-5 pb-3.5 text-[0.8125rem]">
         {markers.map((m, i) => {
           const family = markerFamily(m)
           return (
-            <li key={`${m.time}-${m.text}-${i}`} className="flex flex-wrap gap-x-3 border-t border-rule py-1 first:border-t-0">
+            <li key={`${m.time}-${m.text}-${i}`} className="flex flex-wrap gap-x-3 border-t border-rule py-1.5 first:border-t-0">
               <span className="mono text-muted">
                 {formatDateTime(m.time, zone)} {ZONES[zone].label}
               </span>
@@ -55,22 +55,21 @@ function SignalsList({ data }: { data: SymbolChart }) {
 
 function Legend({ bands }: { bands: boolean }) {
   return (
-    <ul className="m-0 flex list-none flex-wrap gap-x-4 gap-y-1 px-3.5 py-2 text-xs text-muted">
+    <ul className="m-0 flex list-none flex-wrap gap-x-5 gap-y-1 px-5 py-2.5 text-xs text-muted">
       <li>
         <span className="legend-mark up" aria-hidden="true">▲</span>
-        <span className="legend-mark down" aria-hidden="true">▼</span> strategy entry and exit
+        <span className="legend-mark down" aria-hidden="true">▼</span> strategy
       </li>
       <li>
-        <span className="legend-mark warn" aria-hidden="true">▼</span> account exit (rotation, reconcile)
+        <span className="legend-mark warn" aria-hidden="true">▼</span> account exit
       </li>
       <li>
         <span className="legend-mark" style={{ color: 'var(--fill-buy)' }} aria-hidden="true">●</span>
-        <span className="legend-mark" style={{ color: 'var(--fill-sell)' }} aria-hidden="true">●</span> broker fill, buy
-        and sell
+        <span className="legend-mark" style={{ color: 'var(--fill-sell)' }} aria-hidden="true">●</span> broker fill
       </li>
       {bands ? (
         <li>
-          <span className="legend-mark" style={{ color: 'var(--info)' }} aria-hidden="true">—</span> Bollinger bands
+          <span className="legend-mark" style={{ color: 'var(--info)' }} aria-hidden="true">—</span> Bollinger
         </li>
       ) : null}
     </ul>
@@ -116,7 +115,7 @@ export function ChartPanel({ symbols, stale }: { symbols: string[]; stale: boole
             </button>
           ))}
         </div>
-        <div className="px-3.5 py-1.5">
+        <div className="px-5 py-2">
           <ZoneToggle />
         </div>
       </div>

@@ -303,7 +303,7 @@ function Verdict({
         </div>
       </div>
       {mutation.isError ? (
-        <div className="px-3.5 pb-3">
+        <div className="px-5 pb-4">
           <ErrorNote error={mutation.error} title="The request was not saved." />
         </div>
       ) : null}
@@ -337,7 +337,7 @@ function LookDetail({ look }: { look: LookPresent }) {
   const s = look.style
   const outfit = s?.outfit ?? 'the outfit'
   return (
-    <div className="mt-4 grid gap-4 lg:grid-cols-12">
+    <div className="mt-6 grid gap-6 lg:grid-cols-12">
       <Panel id="keyframe" title="Stage keyframe" className="lg:col-span-8" meta={<span>what the render starts from</span>}>
         <Shot key={look.keyframe_url} src={look.keyframe_url} alt={`Stage keyframe for ${look.date}: ${outfit}`} variant="keyframe" />
       </Panel>
@@ -383,11 +383,11 @@ function LookDetail({ look }: { look: LookPresent }) {
             Identity is face similarity to the host, from 0 to 1. {w ? `Season: ${w.season}.` : ''}
           </p>
           {s ? (
-            <details className="disclosure -mx-3.5 mt-3 border-t border-rule">
+            <details className="disclosure -mx-5 mt-4 border-t border-rule">
               <summary>The prompt the stylist wrote</summary>
-              <p className="m-0 px-3.5 pb-2 mono text-[0.8125rem]">{s.outfit}</p>
-              {s.hair ? <p className="m-0 px-3.5 pb-2 text-[0.8125rem]">Hair: {s.hair}</p> : null}
-              {s.jewellery ? <p className="m-0 px-3.5 pb-2 text-[0.8125rem]">Jewellery: {s.jewellery}</p> : null}
+              <p className="m-0 px-5 pb-2 mono text-[0.8125rem]">{s.outfit}</p>
+              {s.hair ? <p className="m-0 px-5 pb-2 text-[0.8125rem]">Hair: {s.hair}</p> : null}
+              {s.jewellery ? <p className="m-0 px-5 pb-2 text-[0.8125rem]">Jewellery: {s.jewellery}</p> : null}
             </details>
           ) : null}
         </div>
@@ -441,9 +441,9 @@ export function LookPage() {
 
   return (
     <>
-      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+      <div className="mb-6 flex flex-wrap items-baseline justify-between gap-2">
         <div>
-          <h1 className="m-0 text-2xl">Tonight's look</h1>
+          <h1 className="m-0 text-xl">Tonight's look</h1>
           {look && !isBuilderError(look) ? (
             <p className="m-0 mt-0.5 text-[0.8125rem] text-muted">
               {formatIsoDate(look.date)}, presented by {look.host}

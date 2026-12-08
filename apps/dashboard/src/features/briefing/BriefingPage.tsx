@@ -36,7 +36,7 @@ function EditionList({ editions, currentId, onPick }: { editions: Edition[]; cur
       <div className="max-h-[34rem] overflow-y-auto">
         {groupByDate(editions).map((group) => (
           <div key={group.date} role="group" aria-labelledby={`ed-${group.date}`}>
-            <h3 id={`ed-${group.date}`} className="m-0 px-3.5 pt-3 pb-1.5 text-xs text-muted">
+            <h3 id={`ed-${group.date}`} className="m-0 px-5 pt-3.5 pb-1.5 text-xs font-medium text-muted">
               {formatIsoDate(group.date)}
             </h3>
             {group.editions.map((e) => {
@@ -336,7 +336,7 @@ export function BriefingPage() {
   let body
   if (query.isPending) {
     body = (
-      <div className="grid gap-4 lg:grid-cols-12">
+      <div className="grid gap-6 lg:grid-cols-12">
         <Skeleton className="aspect-video lg:col-span-8" />
         <Skeleton className="h-64 lg:col-span-4" />
       </div>
@@ -364,7 +364,7 @@ export function BriefingPage() {
     )
   } else {
     body = (
-      <div className="grid gap-4 lg:grid-cols-12">
+      <div className="grid gap-6 lg:grid-cols-12">
         <div className="min-w-0 lg:col-span-8">
           {announced ? (
             <div className="note mb-3 flex flex-wrap items-center justify-between gap-2" role="status">
@@ -387,8 +387,8 @@ export function BriefingPage() {
 
   return (
     <>
-      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-        <h1 className="m-0 text-2xl">Briefing</h1>
+      <div className="mb-6 flex flex-wrap items-baseline justify-between gap-2">
+        <h1 className="m-0 text-xl">Briefing</h1>
         {query.data ? (
           <p className="m-0 text-xs text-muted">
             Archive updated <Age epoch={isoToEpoch(query.data.generated_at)} />

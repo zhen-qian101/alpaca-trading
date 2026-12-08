@@ -55,9 +55,11 @@ describe('app shell', () => {
     const banner = await screen.findByRole('alert')
     expect(banner).toHaveTextContent('Home box not reporting since 4 Mar 16:05 ET.')
     expect(screen.getByText('4 min without a report')).toBeInTheDocument()
-    // Every snapshot panel says so itself, not only the banner.
-    expect(screen.getAllByText('Stale').length).toBeGreaterThanOrEqual(5)
+    // Every visible snapshot section says so itself, not only the banner.
+    expect(screen.getAllByText('Stale').length).toBeGreaterThanOrEqual(3)
     expect(document.getElementById('positions')).toHaveAttribute('data-stale', 'true')
+    await userEvent.click(screen.getByRole('button', { name: /Rotation board/ }))
+    expect(document.getElementById('board')).toHaveAttribute('data-stale', 'true')
   })
 
   // F9: polling pauses while the tab is hidden but the clock does not. On

@@ -25,7 +25,7 @@ function Overview({ text }: { text: string }) {
   const id = useId()
   const long = text.length > OVERVIEW_PREVIEW_CHARS
   return (
-    <div className="px-3.5 pt-3 text-[0.8125rem]">
+    <div className="px-5 pt-3.5 text-[0.8125rem] leading-relaxed">
       <p id={id} className={`m-0 max-w-[72ch] whitespace-pre-line ${long && !open ? 'line-clamp-4' : ''}`}>
         <Emphasised text={text} />
       </p>
@@ -110,7 +110,7 @@ function ContingencyList({ rows }: { rows: BoardRow[] }) {
   const withAny = rows.filter((r) => r.contingencies.length > 0)
   if (withAny.length === 0) return null
   return (
-    <div className="border-t border-rule px-3.5 py-2.5 sm:hidden" data-testid="contingencies-narrow">
+    <div className="border-t border-rule px-5 py-3 sm:hidden" data-testid="contingencies-narrow">
       <h3 className="m-0 text-xs font-semibold text-muted">Contingencies</h3>
       <dl className="m-0">
         {withAny.map((row) => (
@@ -157,7 +157,7 @@ export function BoardPanel({ snapshot, stale }: { snapshot: SnapshotResponse | u
       ) : (
         <>
           {board.notes._ ? <Overview text={board.notes._} /> : null}
-          <dl className="m-0 flex flex-wrap gap-x-6 gap-y-1 px-3.5 py-2.5 text-xs">
+          <dl className="m-0 flex flex-wrap gap-x-6 gap-y-1 px-5 py-3 text-xs">
             <div className="flex gap-1.5">
               <dt className="text-muted">Max open positions</dt>
               <dd className="m-0 mono">{board.max_open_positions ?? '—'}</dd>
@@ -198,10 +198,6 @@ export function BoardPanel({ snapshot, stale }: { snapshot: SnapshotResponse | u
             </TableScroll>
           )}
           <ContingencyList rows={board.rows} />
-          <p className="m-0 px-3.5 py-2 text-xs text-muted">
-            If taken: the share of equity, after the put sleeve's reserve, that one position in that name would
-            deploy. The book holds one position at a time, so these do not add up.
-          </p>
           <NotesList notes={board.notes} />
         </>
       )}
@@ -215,7 +211,7 @@ function NotesList({ notes }: { notes: Record<string, string> }) {
   return (
     <details className="disclosure border-t border-rule">
       <summary>Research notes by symbol</summary>
-      <dl className="m-0 px-3.5 pb-3">
+      <dl className="m-0 px-5 pb-4">
         {keys.map((k) => (
           <div key={k} className="py-1.5">
             <dt className="sym mono font-bold">{k}</dt>

@@ -9,22 +9,21 @@ function HaltMeter({ portfolio }: { portfolio: Portfolio }) {
   const used = Math.min(1, Math.max(0, h.used_frac))
   const level = h.tripped || used >= 1 ? 'bad' : used >= 0.6 ? 'warn' : 'ok'
   return (
-    <div className="min-w-0 flex-1 basis-72">
+    <div className="min-w-0 w-full">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-        <h3 className="m-0 text-[0.8125rem]">Daily loss halt</h3>
+        <h3 className="m-0 text-xs font-medium text-muted">Daily loss limit</h3>
         <p className="m-0 text-xs text-muted">
           {h.tripped ? (
             <span className="badge badge--bad">Halted: new buys blocked</span>
           ) : (
             <>
-              <span className="mono text-ink">{pct(lost)}</span> lost of the{' '}
-              <span className="mono text-ink">{pct(h.limit, 0)}</span> limit
+              <span className="mono text-ink">{pct(lost)}</span> / <span className="mono">{pct(h.limit, 0)}</span>
             </>
           )}
         </p>
       </div>
       <div
-        className="meter mt-1.5"
+        className="meter mt-2"
         role="meter"
         aria-label="Share of today's loss limit used"
         aria-valuemin={0}
@@ -34,7 +33,7 @@ function HaltMeter({ portfolio }: { portfolio: Portfolio }) {
       >
         <div className="meter__fill" data-level={level} style={{ width: `${Math.max(used * 100, used > 0 ? 2 : 0)}%` }} />
       </div>
-      <p className="m-0 mt-1 text-xs text-muted">Halts {h.applies_to}.</p>
+      <p className="m-0 mt-1.5 text-[0.6875rem] text-muted">Halts {h.applies_to}.</p>
       <LiveStatus
         message={h.tripped ? 'Daily loss halt tripped: new buys are blocked.' : 'Daily loss halt clear: new buys are allowed.'}
       />
@@ -46,14 +45,14 @@ function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
       <dt className="text-xs text-muted">{label}</dt>
-      <dd className="m-0 mono text-[0.9375rem]">{value}</dd>
+      <dd className="m-0 mt-0.5 mono text-[0.9375rem] text-ink">{value}</dd>
     </div>
   )
 }
 
 /**
- * The account readout across the top of the terminal: equity and today's
- * change as one tape line, the balances beside it, the loss halt beneath.
+ * Minimalist hero equity readout: clean balance hierarchy, day P&L, subtle
+ * liquidity figures, and a hairline daily loss meter.
  */
 export function AccountBand({
   snapshot,
@@ -68,11 +67,11 @@ export function AccountBand({
   return (
     <section
       aria-labelledby="account-title"
-      className="account border-b border-rule pb-4"
+      className="account border-b border-rule pb-7"
       data-stale={stale ? 'true' : undefined}
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
-        <h2 id="account-title" className="m-0 text-[0.8125rem] text-ink">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted">
+        <h2 id="account-title" className="m-0 text-xs font-medium tracking-wide uppercase text-muted">
           Account
         </h2>
         {portfolio && !isBuilderError(portfolio) ? (
@@ -84,37 +83,41 @@ export function AccountBand({
           </>
         ) : null}
         {stale ? <span className="tag tag--warn">Stale</span> : null}
-        {asOf !== null ? <Age epoch={asOf} prefix="reported " /> : null}
+        {asOf !== null ? (
+          <span className="sm:ml-auto">
+            <Age epoch={asOf} prefix="reported " />
+          </span>
+        ) : null}
       </div>
 
       {!snapshot ? (
-        <div className="mt-3 flex flex-wrap gap-6">
-          <Skeleton className="h-10 w-64" />
-          <Skeleton className="h-10 w-80" />
+        <div className="mt-4 flex flex-wrap gap-8">
+          <Skeleton className="h-12 w-64" />
+          <Skeleton className="h-12 w-72" />
         </div>
       ) : isBuilderError(portfolio) || !portfolio ? (
-        <div className="mt-3">
+        <div className="mt-4">
           <BuilderErrorNote what="the account" message={portfolio?.error ?? 'no account section'} />
         </div>
       ) : (
-        <div className="mt-2 flex flex-wrap items-end gap-x-10 gap-y-4">
-          {/* Not a live region: equity moves with every snapshot, and a screen
-              reader would read it out each time. The halt has its own. */}
+        <div className="mt-3 flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
           <div className="min-w-0">
-            <p className="m-0 text-xs text-muted">Equity</p>
-            <p className="m-0 mono text-[2rem] leading-tight font-semibold tracking-tight sm:text-[2.5rem]">
+            <p className="sr-only">Equity</p>
+            <p className="m-0 mono text-[2.25rem] leading-none font-semibold tracking-tight sm:text-[2.875rem]">
               {money(portfolio.equity)}
             </p>
-            <p className={`m-0 mono text-[0.9375rem] ${direction(portfolio.day_pl)}`}>
+            <p className={`m-0 mt-2 mono text-sm ${direction(portfolio.day_pl)}`}>
               {signedMoney(portfolio.day_pl)} ({signedPct(portfolio.day_pl_pct)}) today
             </p>
           </div>
-          <dl className="m-0 grid grid-cols-2 gap-x-8 gap-y-2 sm:grid-cols-3">
-            <Stat label="Cash" value={money(portfolio.cash)} />
-            <Stat label="Buying power" value={money(portfolio.buying_power)} />
-            <Stat label="Previous close" value={money(portfolio.last_equity)} />
-          </dl>
-          <HaltMeter portfolio={portfolio} />
+          <div className="flex min-w-0 flex-col gap-4">
+            <dl className="m-0 grid grid-cols-3 gap-x-8 gap-y-2">
+              <Stat label="Cash" value={money(portfolio.cash)} />
+              <Stat label="Buying power" value={money(portfolio.buying_power)} />
+              <Stat label="Previous close" value={money(portfolio.last_equity)} />
+            </dl>
+            <HaltMeter portfolio={portfolio} />
+          </div>
         </div>
       )}
     </section>
