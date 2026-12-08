@@ -63,3 +63,4 @@ agy mcp add \
 - **Cloudflare push-only architecture:** `web/publisher.py` (1 min cron → private R2 → `alpaca-dashboard` Worker behind Access) and `web/public_export.py` (15 min cron → public R2 → `alpaca-portfolio` static Worker via GitHub Actions). Chinese (`zh`) video cuts stay local-only and are never uploaded to R2 or YouTube.
 - **Video recap recovery:** Use `BRIEFING_DESK_REUSE=1 BRIEFING_DECK_FREEZE=1` when resuming a failed render; verify audio/video sync issues directly on the rendered MP4 streams before blaming upstream sources.
 - **Skills:** Project skills live in `.agents/skills/` (see `.agents/skills/trading-research/SKILL.md`).
+- **Git co-author attribution:** Include `Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>` on Gemini/Antigravity-authored commits and preserve it in squash-merge bodies (`gh pr merge --squash --body ...`) so GitHub attributes `gemini-code-assist` in the repository Contributors list.
