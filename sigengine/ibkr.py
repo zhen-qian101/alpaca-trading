@@ -90,6 +90,24 @@ _LOCK_HELD_SINCE: dict[str, float] = {}
 _SYMBOL_CLIENT_IDS: dict[str, int] = {}
 _CLIENT_ID_GUARD = threading.Lock()
 
+# Negative cache for equity OVERNIGHT contracts that IBKR explicitly answered
+# with Error 200 ("No security definition has been found"). Without this, every
+# 5-minute poll burns round-trips and IBKR's 60 req/10min pacing budget probing
+# venues that don't exist for these tickers. TTL-bounded so if IBKR adds or
+# enables OVERNIGHT support later, the engine picks it up automatically.
+_OVERNIGHT_UNSUPPORTED: dict[str, float] = {}
+_OVERNIGHT_UNSUPPORTED_TTL = 6 * 3600.0
+
+
+def _is_overnight_unsupported(symbol: str) -> bool:
+    ts = _OVERNIGHT_UNSUPPORTED.get(symbol.upper())
+    if ts is None:
+        return False
+    if time.monotonic() - ts >= _OVERNIGHT_UNSUPPORTED_TTL:
+        _OVERNIGHT_UNSUPPORTED.pop(symbol.upper(), None)
+        return False
+    return True
+
 
 def _get_lock(symbol: str) -> threading.Lock:
     with _LOCKS_GUARD:
@@ -227,6 +245,17 @@ def max_lock_held_seconds() -> tuple[str | None, float | None]:
 # threaded concurrency that breaks, likely something in ib_async/asyncio's
 # handling of simultaneous event-loop-driven socket I/O across threads,
 # rather than anything specific to this account/Gateway.
+def is_global_lock_stuck(threshold: float) -> bool:
+    """True if _GLOBAL_CALL_LOCK is currently held by a call that has already
+    exceeded `threshold` seconds. Lets sigengine.engine fast-fail queued
+    symbols to yfinance instead of stacking sequential timeouts behind one
+    wedged IBKR call."""
+    if not _GLOBAL_CALL_LOCK.locked():
+        return False
+    _sym, held_for = max_lock_held_seconds()
+    return held_for is not None and held_for >= threshold
+
+
 _GLOBAL_CALL_LOCK = threading.Lock()
 
 
@@ -429,7 +458,14 @@ def _fetch_one(ib: "IB", contract, bar_size: str, duration: str,
         log.info("qualifyContracts starting: %s", contract)
         qualified = ib.qualifyContracts(contract)
         log.info("qualifyContracts done (%.2fs): %s", time.monotonic() - t0, qualified)
-        if not qualified:
+        # ib_async returns `[None]` (truthy!) when a contract fails to qualify
+        # (e.g. Error 200 on exchange='OVERNIGHT'). Treating `[None]` as truthy
+        # sent a second doomed reqHistoricalData() right behind it every poll.
+        if not qualified or not any(qualified):
+            if getattr(contract, "exchange", "") == "OVERNIGHT":
+                sym = str(getattr(contract, "symbol", "") or "").upper()
+                if sym:
+                    _OVERNIGHT_UNSUPPORTED[sym] = time.monotonic()
             return None
         t1 = time.monotonic()
         log.info("reqHistoricalData starting: %s bar_size=%s duration=%s what_to_show=%s",
@@ -574,7 +610,10 @@ def fetch_bars(symbol: str, interval: str) -> Optional[pd.DataFrame]:
         if smart_df is None:
             log.warning("IBKR returned no SMART bars for %s %s (not subscribed?)", symbol, iv)
             return None
-        overnight_df = _fetch_one(ib, _contract_for(symbol, "OVERNIGHT"), bar_size, duration)
+        if _is_overnight_unsupported(symbol):
+            overnight_df = None
+        else:
+            overnight_df = _fetch_one(ib, _contract_for(symbol, "OVERNIGHT"), bar_size, duration)
         if overnight_df is None:
             log.debug("%s: no OVERNIGHT bars (not entitled or not supported) — SMART-only", symbol)
             df = smart_df

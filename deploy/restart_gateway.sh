@@ -125,7 +125,14 @@ done
 
 IBC_PATH="${IBC_PATH:-$HOME/IBC}"
 TWS_PATH="${TWS_PATH:-$HOME/Jts}"
-TWS_MAJOR_VRSN="${TWS_MAJOR_VRSN:-1045}"
+if [ -z "${TWS_MAJOR_VRSN:-}" ]; then
+  GW_DIR="${TWS_PATH}/ibgateway"
+  if [ -d "$GW_DIR" ]; then
+    TWS_MAJOR_VRSN="$(find "$GW_DIR" -maxdepth 1 -mindepth 1 -type d \
+      -name '[0-9]*' -printf '%f\n' 2>/dev/null | sort -n | tail -1)"
+  fi
+  TWS_MAJOR_VRSN="${TWS_MAJOR_VRSN:-1053}"
+fi
 IBC_INI="${IBC_INI:-$HOME/.config/ibc/ibc.ini}"
 LOG_PATH="${LOG_PATH:-/mnt/sandisk/alpaca/logs/ibc}"
 TRADING_MODE="${IBKR_TRADING_MODE:-paper}"

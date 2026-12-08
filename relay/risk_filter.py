@@ -107,11 +107,34 @@ def _is_dup(ticker: str, action: str) -> bool:
     return False
 
 
-def _load_decisions() -> dict:
+def _load_decisions_checked() -> tuple[dict, str | None]:
+    """Read decisions.json and distinguish 'missing' from 'corrupt'.
+
+    * Missing file (`FileNotFoundError`): returns `({}, None)` — permissive
+      Phase-1 / test default.
+    * Corrupt / unreadable / non-object JSON: returns `({}, reason)` so
+      `check()` can FAIL CLOSED on new entries (allowlist/bias/size gates must
+      never silently drop open because an LLM emitted a bad quote escape) while
+      still allowing exits (`sell`/`close`) to reduce risk.
+    """
     try:
-        return json.loads(DECISIONS_FILE.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        raw = DECISIONS_FILE.read_text()
+    except FileNotFoundError:
+        return {}, None
+    except OSError as e:
+        return {}, f"decisions.json unreadable ({e})"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return {}, f"decisions.json is malformed JSON ({e})"
+    if not isinstance(parsed, dict):
+        return {}, f"decisions.json holds {type(parsed).__name__}, expected JSON object"
+    return parsed, None
+
+
+def _load_decisions() -> dict:
+    d, _err = _load_decisions_checked()
+    return d
 
 
 def _parse_utc(ts) -> datetime | None:
@@ -320,7 +343,16 @@ def check(payload, account=None, positions=None) -> dict | None:
     same-symbol buy (top-up) just submits. This gate still blocks a buy on any
     symbol whose `bias` is not `long`, unless a contingency permits it.
     """
-    d = _load_decisions()
+    d, load_err = _load_decisions_checked()
+    # FAIL CLOSED ON CORRUPT DECISIONS FOR ENTRIES ONLY. A malformed
+    # decisions.json used to return {} and quietly drop allowlist, bias, and
+    # per-symbol max_position gates (2026-09-21 incident). Exits remain allowed
+    # so an open position can never be trapped by a broken research file.
+    if load_err is not None and payload.action == "buy":
+        raise RiskError(
+            f"{load_err} — blocking new buy entries until decisions.json is repaired",
+            transient=True,
+        )
     allow_ext = bool(d.get("allow_extended_hours", False))
 
     # 0. Dedup identical alerts within the window. TRANSIENT by definition —

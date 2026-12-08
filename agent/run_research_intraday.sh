@@ -62,6 +62,12 @@ PROMPT="$(sed -e "s|{{WATCHLIST}}|${WATCHLIST}|g" -e "s|{{DATE}}|${DATE}|g" \
 
 echo "[$(date -u +%FT%TZ)] intraday refresh for ${WATCHLIST}"
 DECISION_FILE="decisions/decisions.json"
+DECISION_BACKUP=""
+if [ -f "$DECISION_FILE" ]; then
+  DECISION_BACKUP="$(mktemp "${DECISION_FILE}.bak.XXXXXX")"
+  cp -p "$DECISION_FILE" "$DECISION_BACKUP"
+  trap '[ -n "${DECISION_BACKUP:-}" ] && rm -f "$DECISION_BACKUP"' EXIT
+fi
 BEFORE_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 
 # `|| true` is load-bearing: `set -e` would otherwise abort the script the
@@ -111,8 +117,27 @@ PYEOF
   exit 1
 fi
 
-# Clamp any over-limit values.
-.venv/bin/python -m agent.validate_decisions --watchlist "${WATCHLIST}"
+# Clamp any over-limit values. If the model wrote malformed JSON, restore the
+# pre-run backup atomically so the live decision file never stays corrupt.
+if ! .venv/bin/python -m agent.validate_decisions --watchlist "${WATCHLIST}"; then
+  CORRUPT_COPY="${DECISION_FILE}.corrupt-$(date -u +%Y%m%dT%H%M%SZ)"
+  cp -p "$DECISION_FILE" "$CORRUPT_COPY" 2>/dev/null || true
+  if [ -n "${DECISION_BACKUP:-}" ] && [ -f "$DECISION_BACKUP" ]; then
+    mv -f "$DECISION_BACKUP" "$DECISION_FILE"
+    echo "ERROR: ${DECISION_FILE} was invalid JSON (saved forensic copy ${CORRUPT_COPY}) — restored previous known-good file."
+  else
+    echo "ERROR: ${DECISION_FILE} was invalid JSON and no pre-run backup existed (saved ${CORRUPT_COPY})."
+  fi
+  .venv/bin/python - <<'PYEOF' || true
+from relay.config import JOURNAL_FILE
+from relay.logger import append_event
+append_event(JOURNAL_FILE, {
+    "event": "research_invalid_json",
+    "reason": "intraday research wrote invalid JSON to decisions.json; restored prior validated file",
+})
+PYEOF
+  exit 1
+fi
 
 # Rotate: close any held symbol that's no longer today's single pick. The new
 # pick only enters on its own EMA cross-up (a TradingView alert), not here.

@@ -50,6 +50,12 @@ echo "[$(date -u +%FT%TZ)] running research for ${WATCHLIST}"
 # account holds — arbitrary shell is too large a blast radius for that.
 # agent/live_state.py exists so it does not need shell to get the numbers.
 DECISION_FILE="decisions/decisions.json"
+DECISION_BACKUP=""
+if [ -f "$DECISION_FILE" ]; then
+  DECISION_BACKUP="$(mktemp "${DECISION_FILE}.bak.XXXXXX")"
+  cp -p "$DECISION_FILE" "$DECISION_BACKUP"
+  trap '[ -n "${DECISION_BACKUP:-}" ] && rm -f "$DECISION_BACKUP"' EXIT
+fi
 BEFORE_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 MCP_TOOLS="get_stock_snapshot,get_stock_bars,get_crypto_snapshot,get_crypto_bars,get_news,get_market_movers,get_most_active_stocks"
 
@@ -92,8 +98,28 @@ PYEOF
   exit 1
 fi
 
-# Clamp any over-limit values the model may have emitted.
-.venv/bin/python -m agent.validate_decisions --watchlist "${WATCHLIST}"
+# Clamp any over-limit values the model may have emitted. If the model wrote
+# malformed JSON (e.g. an unescaped quote inside notes), restore the pre-run
+# backup atomically so the live decision file never stays corrupt on disk.
+if ! .venv/bin/python -m agent.validate_decisions --watchlist "${WATCHLIST}"; then
+  CORRUPT_COPY="${DECISION_FILE}.corrupt-$(date -u +%Y%m%dT%H%M%SZ)"
+  cp -p "$DECISION_FILE" "$CORRUPT_COPY" 2>/dev/null || true
+  if [ -n "${DECISION_BACKUP:-}" ] && [ -f "$DECISION_BACKUP" ]; then
+    mv -f "$DECISION_BACKUP" "$DECISION_FILE"
+    echo "ERROR: ${DECISION_FILE} was invalid JSON (saved forensic copy ${CORRUPT_COPY}) — restored previous known-good file."
+  else
+    echo "ERROR: ${DECISION_FILE} was invalid JSON and no pre-run backup existed (saved ${CORRUPT_COPY})."
+  fi
+  .venv/bin/python - <<'PYEOF' || true
+from relay.config import JOURNAL_FILE
+from relay.logger import append_event
+append_event(JOURNAL_FILE, {
+    "event": "research_invalid_json",
+    "reason": "daily research wrote invalid JSON to decisions.json; restored prior validated file",
+})
+PYEOF
+  exit 1
+fi
 
 # Rotate: close any held symbol that's no longer today's single pick. The new
 # pick only enters on its own EMA cross-up (a TradingView alert), not here.
