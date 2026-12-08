@@ -4,26 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#09090b">
 <title>Look review — Alpaca Terminal</title>
 <link rel="stylesheet" href="/styles.css">
 <link rel="stylesheet" href="/look.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>👔</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='5' fill='%23f4f4f5'/></svg>">
 </head>
 <body>
 
 <header class="topbar">
-  <div class="brand">
-    <span class="brand__mark">ALPACA</span>
-    <span class="brand__sub">look review</span>
-  </div>
-  <div class="topbar__status">
-    <span id="verdictBadge" class="badge badge--muted">…</span>
-    <span id="hostBadge" class="badge badge--muted">host —</span>
-  </div>
-  <div class="topbar__right">
-    <select id="dateSel" class="btn" title="Which session's look"></select>
-    <a class="btn" href="/" title="Back to the terminal">terminal</a>
-    <a class="btn" href="/briefing.html" title="Daily research briefing video">briefing</a>
+  <div class="topbar__inner">
+    <a class="brand" href="/">
+      <span class="brand__dot" aria-hidden="true"></span>
+      <span class="brand__mark">alpaca</span>
+      <span class="brand__sub">look review</span>
+    </a>
+    <div class="topbar__status">
+      <span id="verdictBadge" class="badge badge--muted">…</span>
+      <span id="hostBadge" class="badge badge--muted">host —</span>
+    </div>
+    <div class="topbar__right">
+      <select id="dateSel" class="btn" title="Which session's look"></select>
+      <nav class="navpill" aria-label="Views">
+        <a class="navlink" href="/" title="Back to the terminal">Terminal</a>
+        <a class="navlink" href="/briefing.html" title="Daily research briefing video">Briefing</a>
+        <a class="navlink navlink--active" href="/look.html" aria-current="page">Look</a>
+      </nav>
+    </div>
   </div>
 </header>
 

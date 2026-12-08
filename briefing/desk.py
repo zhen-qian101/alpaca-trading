@@ -535,7 +535,7 @@ def _zoom(box: dict, w: int, h: int, lo: float, hi: float) -> tuple[float, float
 # --------------------------------------------------------------------------
 # the slide
 # --------------------------------------------------------------------------
-_ACCENT = "#f2a93b"
+_ACCENT = "#f4f4f5"
 _HOLD_S = 1.8          # establishing shot: the whole terminal, before the first push
 
 
@@ -561,8 +561,8 @@ def build_desk_slide_html(shot_rel: str, iw: int, ih: int, panels: dict, timing:
                   f'ease:"power2.inOut"}},{at:.2f});')
         rings += (f'<div id="ring{i}" style="position:absolute;left:{box["x"] - 6}px;'
                   f'top:{box["y"] - 6}px;width:{box["width"] + 12}px;height:{box["height"] + 12}px;'
-                  f'border:3px solid {_ACCENT};border-radius:14px;opacity:0;'
-                  f'box-shadow:0 0 0 9999px rgba(5,7,13,.55),0 0 34px {_ACCENT}88"></div>')
+                  f'border:2px solid rgba(244,244,245,.88);border-radius:14px;opacity:0;'
+                  f'box-shadow:0 0 0 9999px rgba(5,5,7,.60),0 0 28px rgba(244,244,245,.24)"></div>')
         moves += (f'tl.to("#ring{i}",{{opacity:1,duration:0.45}},{at + 0.55:.2f});'
                   f'tl.to("#ring{i}",{{opacity:0,duration:0.4}},'
                   f'{at + max(1.8, t["dur"] - 0.3):.2f});')
@@ -572,36 +572,36 @@ def build_desk_slide_html(shot_rel: str, iw: int, ih: int, panels: dict, timing:
 <meta name="viewport" content="width={w}, height={h}"/>
 <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
 <style>*{{margin:0;padding:0;box-sizing:border-box}}
-html,body{{width:{w}px;height:{h}px;overflow:hidden;background:#05070d;
+html,body{{width:{w}px;height:{h}px;overflow:hidden;background:#050507;
 font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}}</style>
 </head><body>
 <div id="root" data-composition-id="main" data-start="0" data-duration="{duration:.2f}"
      data-width="{w}" data-height="{h}">
   <div {clip} data-track-index="0" style="position:absolute;inset:0;
-       background:radial-gradient(120% 90% at 50% 0%,#111a2b,#05070d 70%)"></div>
+       background:radial-gradient(120% 90% at 50% 0%,#141418,#050507 72%)"></div>
   <div {clip} data-track-index="0" style="position:absolute;inset:0;overflow:hidden">
     <div id="stage" style="position:absolute;left:0;top:0;width:{iw}px;height:{ih}px;
          transform-origin:0 0">
-      <img src="{shot_rel}" width="{iw}" height="{ih}" style="display:block;border-radius:10px"/>
+      <img src="{shot_rel}" width="{iw}" height="{ih}" style="display:block;border-radius:12px"/>
       {rings}
     </div>
   </div>
   <div {clip} data-track-index="1" id="hold" style="position:absolute;inset:0;
-       pointer-events:none;background:rgba(5,7,13,.62)"></div>
+       pointer-events:none;background:rgba(5,5,7,.60)"></div>
   <div {clip} data-track-index="1" style="position:absolute;inset:0;pointer-events:none;
-       background:linear-gradient(to bottom,rgba(5,7,13,.72) 0,rgba(5,7,13,0) 230px,
-       rgba(5,7,13,0) 60%,rgba(5,7,13,.88) 100%)"></div>
+       background:linear-gradient(to bottom,rgba(5,5,7,.72) 0,rgba(5,5,7,0) 230px,
+       rgba(5,5,7,0) 60%,rgba(5,5,7,.88) 100%)"></div>
   <div {clip} data-track-index="2" id="chip" style="position:absolute;top:46px;left:70px;
        display:flex;align-items:center;gap:14px;padding:10px 22px;border-radius:999px;
-       background:rgba(9,12,20,.72);border:1px solid #2b3242">
-    <span style="width:13px;height:13px;border-radius:50%;background:#2ecc71;
-          box-shadow:0 0 14px #2ecc71"></span>
-    <span style="font-size:22px;letter-spacing:.22em;color:#dfe5f0;font-weight:700;
+       background:rgba(14,14,17,.82);border:1px solid rgba(255,255,255,.14)">
+    <span style="width:12px;height:12px;border-radius:50%;background:#34d399;
+          box-shadow:0 0 12px rgba(52,211,153,.7)"></span>
+    <span style="font-size:21px;letter-spacing:.2em;color:{_ACCENT};font-weight:600;
           text-transform:uppercase">Live desk · {G._esc(stamp)}</span></div>
   <div {clip} data-track-index="2" id="title" style="position:absolute;top:118px;left:70px">
-    <div style="font-size:92px;font-weight:800;color:#fff;letter-spacing:1px;
-         text-shadow:0 6px 30px #000c;line-height:1">THE BOOK</div>
-    <div style="font-size:25px;letter-spacing:.28em;color:{_ACCENT};font-weight:700;
+    <div style="font-size:92px;font-weight:800;color:{_ACCENT};letter-spacing:-1px;
+         text-shadow:0 6px 30px rgba(0,0,0,.85);line-height:1">THE BOOK</div>
+    <div style="font-size:23px;letter-spacing:.26em;color:#a1a1aa;font-weight:600;
          text-transform:uppercase;margin-top:12px">What the system is actually doing</div></div>
   <audio src="{audio_rel}" data-start="0"></audio>
 </div>
