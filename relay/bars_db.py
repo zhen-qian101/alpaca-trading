@@ -33,6 +33,10 @@ def _connect() -> sqlite3.Connection:
     if _CONN is None:
         ensure_data_dirs()
         _CONN = sqlite3.connect(str(BARS_DB_FILE), check_same_thread=False)
+        # WAL lets concurrent readers (web/server.py, web/publisher.py,
+        # agent/live_state.py) read without blocking engine writes.
+        _CONN.execute("PRAGMA journal_mode=WAL")
+        _CONN.execute("PRAGMA busy_timeout=5000")
         _CONN.execute(
             """CREATE TABLE IF NOT EXISTS bars (
                    symbol   TEXT NOT NULL,

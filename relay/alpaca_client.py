@@ -145,6 +145,19 @@ class AlpacaClient:
         except Exception:  # pragma: no cover - exotic session object
             pass
 
+    @staticmethod
+    def _position_symbol(symbol: str) -> str:
+        """Format `symbol` for Alpaca's `/v2/positions/{symbol}` path endpoints.
+
+        Alpaca's order-submit endpoint accepts `"BTC/USD"`, but its positions
+        endpoints (`GET/DELETE /v2/positions/{symbol}`) store crypto without
+        the slash (`"BTCUSD"`) and return HTTP 404 when given `"BTC/USD"`
+        because the slash splits the URL path (live 2026-10-15 15h 404 loop).
+        """
+        if is_crypto_symbol(symbol):
+            return symbol.upper().replace("/", "")
+        return symbol
+
     # --- account / positions -------------------------------------------------
     def get_account(self):
         return self.client.get_account()
@@ -226,29 +239,33 @@ class AlpacaClient:
 
     # --- orders ---------------------------------------------------------------
     def market_order(self, symbol: str, qty: float, side: str, tif: str = "day",
-                     extended_hours: bool = False):
-        return self.client.submit_order(
-            MarketOrderRequest(
-                symbol=symbol,
-                qty=qty,
-                side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
-                time_in_force=TimeInForce.__members__[tif.upper()],
-                extended_hours=extended_hours,
-            )
+                     extended_hours: bool = False,
+                     client_order_id: str | None = None):
+        req_kwargs = dict(
+            symbol=symbol,
+            qty=qty,
+            side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
+            time_in_force=TimeInForce.__members__[tif.upper()],
+            extended_hours=extended_hours,
         )
+        if client_order_id:
+            req_kwargs["client_order_id"] = client_order_id[:48]
+        return self.client.submit_order(MarketOrderRequest(**req_kwargs))
 
     def limit_order(self, symbol: str, qty: float, side: str, limit_price: float, tif: str = "day",
-                    extended_hours: bool = False):
-        return self.client.submit_order(
-            LimitOrderRequest(
-                symbol=symbol,
-                qty=qty,
-                side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
-                limit_price=limit_price,
-                time_in_force=TimeInForce.__members__[tif.upper()],
-                extended_hours=extended_hours,
-            )
+                    extended_hours: bool = False,
+                    client_order_id: str | None = None):
+        req_kwargs = dict(
+            symbol=symbol,
+            qty=qty,
+            side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
+            limit_price=limit_price,
+            time_in_force=TimeInForce.__members__[tif.upper()],
+            extended_hours=extended_hours,
         )
+        if client_order_id:
+            req_kwargs["client_order_id"] = client_order_id[:48]
+        return self.client.submit_order(LimitOrderRequest(**req_kwargs))
 
     def close_position(self, symbol: str):
         """Flatten any open position in the symbol (handles residual/fractional).
@@ -257,4 +274,4 @@ class AlpacaClient:
         hours. order_manager.handle() routes extended-hours closes through a
         manual limit_order() instead of this method; see its extended-hours
         branch."""
-        return self.client.close_position(symbol)
+        return self.client.close_position(self._position_symbol(symbol))

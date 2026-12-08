@@ -7,11 +7,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from .decisions_schema import validate_decision
 
 DECISIONS_PATH = Path("decisions/decisions.json")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main() -> None:
@@ -23,7 +38,7 @@ def main() -> None:
     raw = json.loads(path.read_text())
     wl = [s.strip().upper() for s in args.watchlist.split(",") if s.strip()]
     cleaned = validate_decision(raw, wl or None)
-    path.write_text(json.dumps(cleaned, indent=2) + "\n")
+    _write_atomic(path, json.dumps(cleaned, indent=2) + "\n")
     print(f"✅ validated + clamped {path}")
     print(json.dumps(cleaned, indent=2))
 

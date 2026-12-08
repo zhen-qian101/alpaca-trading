@@ -54,26 +54,34 @@ def symbol_strategies(cfg: dict) -> list[dict]:
 def run_symbol_strategies(df: pd.DataFrame, cfg: dict, sym: str = "") -> list[dict]:
     """Run every strategy configured for this symbol over `df`, tag each event
     with which strategy produced it, and return them merged in time order."""
-    events = []
-    for spec in symbol_strategies(cfg):
+    # AN EXIT AT A TIMESTAMP IS PROCESSED BEFORE AN ENTRY AT THE SAME ONE —
+    # ACROSS STRATEGIES, NEVER INVERTING EVENTS WITHIN THE SAME STRATEGY.
+    #
+    # Cross-strategy handoff (audit 2026-08-27, E8): sorting on ts alone left
+    # same-bar ties to config ordering, so a bollinger_rsi `buy` at bar T could
+    # fire before a macd_sma `close` at the same T. Ranking a strategy whose
+    # first event at T is an exit ahead of one whose first event at T is an
+    # entry makes handoffs config-order-independent.
+    #
+    # Intra-strategy same-bar buy+stop (2026-10-29 ORCL incident): a single
+    # strategy can enter at bar T (using prev close as open proxy) and hit its
+    # stop on bar T's close, emitting [buy@T, close@T]. Globally sorting by
+    # action rank flipped that into [close@T, buy@T], so live skipped the stop
+    # ("not holding"), filled the buy, and left _simulated_position reporting
+    # long forever. Keying the tie-break by each strategy's FIRST action at ts
+    # and preserving intra-strategy sequence fixes both cases simultaneously.
+    tagged: list[tuple[object, int, int, int, dict]] = []
+    for strat_idx, spec in enumerate(symbol_strategies(cfg)):
         runner = STRATEGY_RUNNERS.get(spec.get("type"))
         if runner is None:
             raise ValueError(f"{sym}: unknown strategy type {spec.get('type')!r}")
         ev = runner(df, spec, cfg["deploy"], cfg["stop"])
-        for e in ev:
+        first_rank_at_ts: dict = {}
+        for intra_seq, e in enumerate(ev):
             e["strategy"] = spec["type"]
-        events.extend(ev)
-    # AN EXIT AT A TIMESTAMP IS PROCESSED BEFORE AN ENTRY AT THE SAME ONE.
-    #
-    # Sorting on ts alone left same-bar ties to Python's stable sort, i.e. to
-    # whichever strategy happens to appear first in the symbol's `strategies`
-    # list in sigengine/config.json — a config ordering silently deciding
-    # trading semantics. Every symbol currently lists macd_sma first, which is
-    # safe by luck; reversed, a bollinger_rsi `buy` at bar T would be fired
-    # before a macd_sma `close` at the same T, fire_event would skip the buy on
-    # `held > 0`, and the close would then flatten the book — a legitimate
-    # strategy handoff turned into an exit with no re-entry (audit 2026-08-27,
-    # E8). Ranking exits first makes the handoff work in either config order,
-    # and matches the book's standing rule that reducing exposure comes first.
-    events.sort(key=lambda e: (e["ts"], _ACTION_RANK.get(e.get("action"), 9)))
-    return events
+            ts = e["ts"]
+            if ts not in first_rank_at_ts:
+                first_rank_at_ts[ts] = _ACTION_RANK.get(e.get("action"), 9)
+            tagged.append((ts, first_rank_at_ts[ts], strat_idx, intra_seq, e))
+    tagged.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [item[4] for item in tagged]

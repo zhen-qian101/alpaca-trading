@@ -48,11 +48,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -281,15 +283,27 @@ def save_aux(aux: dict, dry_run: bool = False) -> None:
 
 # --------------------------------------------------------------------------- sizing
 def _held_qty(positions, symbol: str) -> float:
-    """Qty of `symbol` currently held in the live account (0 if not held)."""
-    target = symbol.upper()
+    """Qty of `symbol` currently held in the live account (0 if not held).
+
+    Canonicalizes both sides so Alpaca's slash-less crypto position symbol
+    (`BTCUSD`) matches the engine's canonical ticker (`BTC/USD`)."""
+    target = canonical_symbol(symbol).upper()
     for p in positions or []:
-        if str(getattr(p, "symbol", "")).upper() == target:
+        if canonical_symbol(str(getattr(p, "symbol", ""))).upper() == target:
             try:
                 return abs(float(getattr(p, "qty", 0.0)))
             except (ValueError, TypeError):
                 return 0.0
     return 0.0
+
+
+def _signal_client_order_id(canon: str, action: str, ev: dict) -> str:
+    """Deterministic <=48-char idempotency key for a strategy signal order."""
+    sym_clean = canon.upper().replace("/", "")
+    ts = str(ev.get("ts") or "")
+    strat = str(ev.get("strategy") or "sig")
+    digest = hashlib.sha256(f"{canon}|{action}|{ts}|{strat}".encode()).hexdigest()[:16]
+    return f"sig-{sym_clean}-{action[:3]}-{digest}"[:48]
 
 
 def _round_qty(qty: float, symbol: str) -> float:
@@ -471,8 +485,10 @@ def fire_event(sym: str, ev: dict, cfg: dict, client: AlpacaClient,
             out["reason"] += f" | computed qty {qty} <= 0"
             append_event(JOURNAL_FILE, {"event": "signal_skip", **out})
             return out
-        payload = OrderRequest(ticker=canon, action="buy", qty=qty, strategy="signal-engine",
-                               price=px)
+        payload = OrderRequest(
+            ticker=canon, action="buy", qty=qty, strategy="signal-engine",
+            price=px, client_order_id=_signal_client_order_id(canon, "buy", ev),
+        )
         out["qty"] = qty
         out["price"] = px      # lets a transiently-blocked entry be rebuilt
 
@@ -512,7 +528,10 @@ def fire_event(sym: str, ev: dict, cfg: dict, client: AlpacaClient,
                                   f"order(s) instead")
             append_event(JOURNAL_FILE, {"event": "signal_skip", **out})
             return out
-        payload = OrderRequest(ticker=canon, action="close", strategy="signal-engine")
+        payload = OrderRequest(
+            ticker=canon, action="close", strategy="signal-engine",
+            client_order_id=_signal_client_order_id(canon, "close", ev),
+        )
 
     else:
         out["status"] = "skip"
@@ -753,6 +772,14 @@ def _detach_worker_threads(ex) -> None:
         pass
 
 
+# Serializes IBKR turns OUTSIDE _IBKR_CALL_TIMEOUT so that waiting in queue
+# behind earlier symbols never steals from THIS symbol's own 20s call budget.
+# Previously 8 worker threads all started their 20s Future.result timer at once
+# while contending on ibkr._GLOBAL_CALL_LOCK (~18-21s serialized wave), so
+# symbols queued late timed out at 20s before even starting their IBKR call.
+_IBKR_CALL_SLOT = threading.Lock()
+
+
 def _ibkr_fetch_with_timeout(sym: str, interval: str):
     """ibkr.fetch_bars(sym, interval), bounded to _IBKR_CALL_TIMEOUT.
 
@@ -762,29 +789,40 @@ def _ibkr_fetch_with_timeout(sym: str, interval: str):
     "stuck", since that's a different, real IBKR-side reliability problem
     worth being able to grep for separately from a normal fallback)."""
     from sigengine import ibkr
-    ex = ThreadPoolExecutor(max_workers=1)
-    fut = ex.submit(ibkr.fetch_bars, sym, interval)
+    queue_budget = ibkr._global_acquire_timeout()
+    if not _IBKR_CALL_SLOT.acquire(timeout=queue_budget):
+        log.warning("%s: IBKR queue wait exceeded %.0fs — falling back", sym, queue_budget)
+        return None
     try:
-        return fut.result(timeout=_IBKR_CALL_TIMEOUT)
-    except FutureTimeoutError:
-        log.warning("%s: IBKR call exceeded %ss (stuck) — abandoning for this "
-                    "cycle, falling back", sym, _IBKR_CALL_TIMEOUT)
-        # The abandoned call's thread keeps running in the background forever
-        # (Python cannot force-kill it) and may leave this SYMBOL's own IBKR
-        # connection object in a confused state even though its TCP socket
-        # stays "connected" — mark it suspect so the NEXT call for this
-        # symbol forces a fresh disconnect+reconnect instead of blindly
-        # reusing it (see sigengine.ibkr.mark_suspect's docstring — per-symbol
-        # connections since the 2026-07-06 rewrite, so this can't affect any
-        # OTHER symbol).
-        ibkr.mark_suspect(sym)
-        return None
-    except Exception as e:
-        log.warning("%s: ibkr.fetch_bars raised %s", sym, e)
-        return None
+        if ibkr.is_global_lock_stuck(_IBKR_CALL_TIMEOUT):
+            log.warning("%s: IBKR global lock already wedged (>%ss) — fast-failing to fallback",
+                        sym, _IBKR_CALL_TIMEOUT)
+            return None
+        ex = ThreadPoolExecutor(max_workers=1)
+        fut = ex.submit(ibkr.fetch_bars, sym, interval)
+        try:
+            return fut.result(timeout=_IBKR_CALL_TIMEOUT)
+        except FutureTimeoutError:
+            log.warning("%s: IBKR call exceeded %ss (stuck) — abandoning for this "
+                        "cycle, falling back", sym, _IBKR_CALL_TIMEOUT)
+            # The abandoned call's thread keeps running in the background forever
+            # (Python cannot force-kill it) and may leave this SYMBOL's own IBKR
+            # connection object in a confused state even though its TCP socket
+            # stays "connected" — mark it suspect so the NEXT call for this
+            # symbol forces a fresh disconnect+reconnect instead of blindly
+            # reusing it (see sigengine.ibkr.mark_suspect's docstring — per-symbol
+            # connections since the 2026-07-06 rewrite, so this can't affect any
+            # OTHER symbol).
+            ibkr.mark_suspect(sym)
+            return None
+        except Exception as e:
+            log.warning("%s: ibkr.fetch_bars raised %s", sym, e)
+            return None
+        finally:
+            ex.shutdown(wait=False)
+            _detach_worker_threads(ex)
     finally:
-        ex.shutdown(wait=False)
-        _detach_worker_threads(ex)
+        _IBKR_CALL_SLOT.release()
 
 
 class DataUnavailable(RuntimeError):
@@ -1579,7 +1617,28 @@ def _fire_new_events(sym: str, new: list[dict], cfg: dict, client: AlpacaClient,
     `held > 0` check alone."""
     fired = []
     bought_this_poll = False
-    for ev in new:
+    for idx, ev in enumerate(new):
+        if ev["action"] == "buy":
+            # Same-bar buy+exit inside the SAME strategy (2026-10-29 ORCL
+            # incident): we only ever see CLOSED bars, so by the time this bar
+            # arrives the strategy has ALREADY stopped out / exited on it.
+            # Skipping the entry avoids opening a doomed position (or eating a
+            # round-trip), while letting the subsequent exit still fire in case
+            # a pre-existing position from another strategy needs to close.
+            same_bar_exit = any(
+                later.get("ts") == ev.get("ts")
+                and later.get("strategy") == ev.get("strategy")
+                and later.get("action") in ("close", "sell")
+                for later in new[idx + 1:]
+            )
+            if same_bar_exit:
+                out = {"ticker": sym, "action": "buy", "status": "skip",
+                       "reason": f"{ev.get('reason', '')} | same-bar exit in same strategy "
+                                 f"(already stopped/closed on bar, strategy={ev.get('strategy')})",
+                       "bar_ts": str(ev["ts"])}
+                append_event(JOURNAL_FILE, {"event": "signal_skip", **out})
+                fired.append(out)
+                continue
         if ev["action"] == "buy" and bought_this_poll:
             # See fire_event's `out` for why this is "ticker"/"bar_ts" and not
             # "symbol"/"ts" — a caller-supplied "ts" overwrites append_event's

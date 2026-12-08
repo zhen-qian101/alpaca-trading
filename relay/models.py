@@ -20,6 +20,10 @@ Fields:
               decisions.json "contingencies" (pre-approved breakout/breakdown
               levels that can override a flat/short bias) — not sent to the
               broker, purely an input to the risk gate.
+  client_order_id
+              optional deterministic idempotency key (<=48 chars) forwarded to
+              Alpaca's order submit endpoints so retries or replays cannot
+              duplicate an order on the broker side.
 """
 from __future__ import annotations
 
@@ -37,5 +41,6 @@ class OrderRequest(BaseModel):
     tif: Literal["day", "gtc"] = "day"
     strategy: str = "default"
     price: float | None = None
+    client_order_id: str | None = None
 
     model_config = {"extra": "ignore"}

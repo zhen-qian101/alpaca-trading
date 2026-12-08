@@ -7,6 +7,7 @@ journal captures every decision regardless of outcome.
 """
 from __future__ import annotations
 
+import inspect
 import time
 
 from .alpaca_client import AlpacaClient, is_definitive_rejection
@@ -152,12 +153,12 @@ class OrderManager:
         relay.csp_manager.pledged_collateral and the sizing in
         sigengine.engine.fire_event).
         """
-        target = ticker.upper()
-        skip = {str(s).upper() for s in (ignore or ())}
+        target = canonical_symbol(ticker).upper()
+        skip = {canonical_symbol(str(s)).upper() for s in (ignore or ())}
         for p in positions or []:
             if not _is_equity_position(p):
                 continue
-            sym = str(getattr(p, "symbol", "")).upper()
+            sym = canonical_symbol(str(getattr(p, "symbol", ""))).upper()
             if sym and sym != target and sym not in skip:
                 return sym
         return None
@@ -171,11 +172,11 @@ class OrderManager:
         internally with no way to request a limit price — outside regular
         hours that would just get rejected, so a manual limit_order() is
         submitted instead, and that needs the exact qty + direction."""
-        target = ticker.upper()
+        target = canonical_symbol(ticker).upper()
         for p in positions or []:
             if not _is_equity_position(p):
                 continue
-            if str(getattr(p, "symbol", "")).upper() == target:
+            if canonical_symbol(str(getattr(p, "symbol", ""))).upper() == target:
                 qty = float(p.qty)
                 return abs(qty), ("sell" if qty > 0 else "buy")
         return None
@@ -267,7 +268,25 @@ class OrderManager:
                 f"through OrderManager.handle()."
             )
 
-    def _close_position(self, ticker: str, positions) -> str:
+    @staticmethod
+    def _client_order_id_kwargs(fn, client_order_id: str | None) -> dict:
+        """Forward `client_order_id` to real AlpacaClient methods (and any test
+        double that accepts it) without breaking legacy fakes whose signatures
+        omit the parameter."""
+        if not client_order_id:
+            return {}
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return {}
+        if "client_order_id" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return {"client_order_id": client_order_id}
+        return {}
+
+    def _close_position(self, ticker: str, positions,
+                        client_order_id: str | None = None) -> str:
         """Close `ticker`'s position, routing through a manual limit order
         with extended_hours=True when outside regular market hours — Alpaca's
         close_position() endpoint always submits a MARKET order internally
@@ -304,6 +323,7 @@ class OrderManager:
                     ticker, qty, side,
                     self._extended_hours_limit_price(ticker, side),
                     "day", extended_hours=True,
+                    **self._client_order_id_kwargs(self.client.limit_order, client_order_id),
                 ),
             )
             return "closed_limit_extended"
@@ -718,7 +738,10 @@ class OrderManager:
 
         try:
             if payload.action == "close":
-                result["status"] = self._close_position(payload.ticker, positions)
+                result["status"] = self._close_position(
+                    payload.ticker, positions,
+                    client_order_id=payload.client_order_id,
+                )
             elif payload.order_type == "limit":
                 if payload.limit_price is None:
                     raise RiskError("limit order requires limit_price")
@@ -727,6 +750,9 @@ class OrderManager:
                     lambda: self.client.limit_order(
                         payload.ticker, payload.qty, payload.action, payload.limit_price,
                         payload.tif, extended_hours=needs_extended,
+                        **self._client_order_id_kwargs(
+                            self.client.limit_order, payload.client_order_id
+                        ),
                     ),
                 )
                 result["status"] = "submitted_limit"
@@ -739,6 +765,9 @@ class OrderManager:
                     return self.client.limit_order(
                         payload.ticker, payload.qty, payload.action, px,
                         payload.tif, extended_hours=True,
+                        **self._client_order_id_kwargs(
+                            self.client.limit_order, payload.client_order_id
+                        ),
                     )
                 self._submit_with_retry(payload.ticker, "limit_extended", _submit_ext)
                 result["status"] = "submitted_limit_extended"
@@ -747,6 +776,9 @@ class OrderManager:
                     payload.ticker, "market",
                     lambda: self.client.market_order(
                         payload.ticker, payload.qty, payload.action, payload.tif,
+                        **self._client_order_id_kwargs(
+                            self.client.market_order, payload.client_order_id
+                        ),
                     ),
                 )
                 result["status"] = "submitted_market"
