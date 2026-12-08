@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # POST-MARKET RECAP → the hosted daily video. Runs after the US close every
-# trading day. Claude summarises WHAT HAPPENED TODAY into decisions/recap_<date>.json
-# (a COSMETIC file), then the offline renderer turns it into the end-of-day recap:
+# trading day. The Antigravity / Gemini research agent (`agy -p`) summarises
+# WHAT HAPPENED TODAY into decisions/recap_<date>.json (a COSMETIC file), then
+# the offline renderer turns it into the end-of-day recap:
 # the presenter's hosted slideshow (see the HOST ERA note at the render below).
 #
 # OUT-OF-BAND from trading: this run writes ONLY the recap file and renders video.
 # It does NOT rotate positions, validate decisions, or set future guardrails, and a
-# hard guard below restores decisions/decisions.json if the agent ever touches it.
+# hard guard below (plus write_file deny) ensures decisions/decisions.json is untouched.
 #
-# Cron (8pm ET every trading day = 10:00 AEST the next morning, Tue–Sat):
-#   0 10 * * 2-6  cd <repo> && ./agent/run_research_postmarket.sh >> agent/recap.log 2>&1
+# Cron (8pm ET Mon-Fri via cron/at_et.sh):
+#   0 * * * * cd <repo> && ./cron/at_et.sh 20:00 1-5 ./agent/run_research_postmarket.sh >> agent/recap.log 2>&1
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=agent/lib_agent.sh
+source agent/lib_agent.sh
 
 WATCHLIST="${1:-GOOG,NVDA,MSFT,AMZN,TSLA,AAPL,META,SOXL,TQQQ,ORCL}"
 # The US trading session that just closed (ET), not the AEST wall-clock date.
@@ -47,17 +50,12 @@ echo "[$(date -u +%FT%TZ)] precomputing session + extended-hours prices"
   || echo "WARN: price precompute failed — agent must source prices itself, and the extended-hours number is the one it gets wrong"
 
 echo "[$(date -u +%FT%TZ)] post-market recap research for ${WATCHLIST} (session ${DATE})"
-claude -p "${PROMPT}" \
-  --allowed-tools WebSearch WebFetch Read Write \
-    mcp__alpaca__get_stock_snapshot \
-    mcp__alpaca__get_stock_bars \
-    mcp__alpaca__get_news \
-    mcp__alpaca__get_stock_latest_trade \
-    mcp__alpaca__get_stock_latest_quote \
-    mcp__alpaca__get_market_movers \
-    mcp__alpaca__get_most_active_stocks \
-  --permission-mode acceptEdits \
-  --output-format text
+MCP_TOOLS="get_stock_snapshot,get_stock_bars,get_news,get_stock_latest_trade,get_stock_latest_quote,get_market_movers,get_most_active_stocks"
+run_agent_headless \
+  --mode postmarket \
+  --prompt "${PROMPT}" \
+  --allow-mcp "${MCP_TOOLS}" \
+  --deny-write "${LIVE}"
 
 restore_live; trap - EXIT   # trade file is safe; render below is pure video
 

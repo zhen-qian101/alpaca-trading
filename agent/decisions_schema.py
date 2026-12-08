@@ -1,6 +1,6 @@
 """Shared decision schema + hard-ceiling validation.
 
-Used by the Claude Code harness path (run_research*.sh -> `claude -p` ->
+Used by the Antigravity / Gemini CLI harness path (run_research*.sh -> `agy -p` ->
 validate_decisions.py) so the relay always loads a schema-valid, clamped
 decisions.json.
 

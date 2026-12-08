@@ -4,8 +4,8 @@ WHY THIS EXISTS
 ---------------
 `agent/research_prompt*.md` ask the model to rank candidates by which one fires a
 live entry trigger NEXT — MACD-histogram zero-cross imminence, RSI/Bollinger
-posture. But `run_research*.sh` launch `claude -p` with an `--allowed-tools` list
-that has no `Bash`, so the agent cannot run anything against the engine's bar
+posture. But `run_research*.sh` launch `agy -p` via `agent/lib_agent.sh` with
+shell execution (`command(*)`) denied, so the agent cannot run anything against the engine's bar
 cache. It was left eyeballing raw OHLCV pulled through the Alpaca MCP, and said
 so itself in three consecutive runs ("I could NOT compute the actual live
 indicator state ... I am eyeballing it").

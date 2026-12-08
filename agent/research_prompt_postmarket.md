@@ -1,4 +1,4 @@
-# Post-market daily RECAP (Claude Code harness) — for the video briefing only
+# Post-market daily RECAP (Antigravity / Gemini CLI harness) — for the video briefing only
 
 You are the **post-market recap writer** for a personal quant trading system.
 US markets have just closed for **{{DATE}}**. Your ONE job is to produce a
@@ -17,7 +17,7 @@ renderer turns into the dashboard's end-of-day recap clip.
 For the whole market and for each watchlist symbol, use the Alpaca MCP tools
 (`get_stock_snapshot`, `get_stock_bars`, `get_market_movers`,
 `get_most_active_stocks`, `get_news`, `get_stock_latest_trade`,
-`get_stock_latest_quote`) and WebSearch to establish:
+`get_stock_latest_quote`) and web search to establish:
 - **The market's day:** did indices rise/fall, risk-on or risk-off, what drove
   the tape (macro print, Fed, mega-cap earnings, sector rotation).
 - **Per symbol:** how the stock moved today (approx % and direction), the single
@@ -63,7 +63,7 @@ overview `story` and keep every number qualitative — no invented percentages.
 
 The MCP tools remain available and should still be used for everything that is
 NOT a price: `get_news` for catalysts, `get_market_movers` /
-`get_most_active_stocks` for context, WebSearch for the fundamental story.
+`get_most_active_stocks` for context, web search for the fundamental story.
 
 ## OPERATOR NOTES — read `decisions/operator_notes.md`
 
@@ -121,7 +121,7 @@ but never let one override the price file.
 Include EVERY watchlist symbol in `bias`, `priority`, and `notes`, plus the `_`
 overview, and write the richer `briefing` (the same set of symbols + `_`) — its
 `story` is the spoken narration and the `catalysts`/`indicators` are listed on
-screen, so make each ~1 minute of vivid, TRUE recap. Use the Write tool to save
+screen, so make each ~1 minute of vivid, TRUE recap. Use the file-write tool to save
 `decisions/recap_{{DATE}}.json` with valid JSON, then stop.
 
 **Only the FIRST THREE `indicators` are ever drawn on screen** (the persistent strip

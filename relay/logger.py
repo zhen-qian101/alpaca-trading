@@ -1,6 +1,6 @@
 """Append-only JSONL journal of every webhook event and order result.
 
-This is the audit trail the Claude journal-review agent reads. One JSON object
+This is the audit trail the weekly journal-review agent reads. One JSON object
 per line, written with file locking so concurrent alerts don't interleave.
 """
 from __future__ import annotations

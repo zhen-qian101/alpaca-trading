@@ -528,7 +528,7 @@ describe('how it’s built', () => {
     const touches = ([px, py]: [number, number], b: ReturnType<typeof box>) =>
       px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h
     const summary = ends('summary')
-    expect(touches(summary.from, box('Claude research'))).toBe(true)
+    expect(touches(summary.from, box('Gemini research'))).toBe(true)
     expect(touches(summary.to, box('Recap renderer'))).toBe(true)
     const journal = ends('journal')
     expect(touches(journal.from, box('Relay'))).toBe(true)

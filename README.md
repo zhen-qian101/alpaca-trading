@@ -1,30 +1,31 @@
 # Alpaca Trading System
 
-**An autonomous paper-trading system with a Claude research layer and a nightly
-AI video recap.**
+**An autonomous paper-trading system with a Gemini / Antigravity research layer
+and a nightly AI video recap.**
 
 A self-hosted signal engine trades a watchlist of US large caps, a leveraged
 Nasdaq ETF and bitcoin on an [Alpaca](https://alpaca.markets) **paper**
 account, around the clock and with nobody at the keyboard. Every trading day
-Claude, run headless through the Claude Code CLI, researches the watchlist and
-decides which names the engine may buy and in what order of preference. The
-engine decides *when*, from its own strategies on hourly bars, and a risk gate
-written in plain code has the last word on every order. A small options sleeve
-sells one cash-secured put a week. Every weekday evening a photoreal AI
-presenter delivers an English video recap of what the book did.
+a Gemini research agent, run headless through the Antigravity CLI (`agy -p`),
+researches the watchlist and decides which names the engine may buy and in what
+order of preference. The engine decides *when*, from its own strategies on
+hourly bars, and a risk gate written in plain code has the last word on every
+order. A small options sleeve sells one cash-secured put a week. Every weekday
+evening a photoreal AI presenter delivers an English video recap of what the
+book did.
 
 > **Disclaimer.** This is a personal engineering project. It trades a **paper
 > (simulated) account only**, and nothing in this repository or on its sites
 > is investment advice, an offer, or a recommendation to buy or sell any
 > security or asset. Simulated results are not indicative of future results.
 > The project is **not affiliated with, endorsed by or sponsored by Alpaca,
-> Interactive Brokers, Anthropic or Cloudflare**; their names appear only to
+> Interactive Brokers, Google or Cloudflare**; their names appear only to
 > describe the services the code talks to.
 
 ## How it fits together
 
 ```
- research crons (New York time)   claude -p · Alpaca MCP (read-only data tools) · web search
+ research crons (New York time)   agy -p · Alpaca MCP (read-only data tools) · web search
         │                         writes decisions/decisions.json, then a validator clamps it
         ▼
  sigengine/engine.py   1-hour bars: IBKR primary, yfinance fallback, SQLite bar cache
@@ -48,17 +49,18 @@ presenter delivers an English video recap of what the book did.
   holds the risk gate, the signal-driven rotation between candidates, the
   extended-hours order routing and the append-only journal
   (`trades.jsonl`). There is no HTTP endpoint and no webhook.
-- **Research layer** (`agent/`). `claude -p` on a cron anchored to New York
-  time, with web search and Alpaca's MCP server. The server is registered
-  without its trading toolset, and each research cron's `--allowed-tools`
-  list admits only read-only market-data and news tools from it (seven at
-  most). It writes `decisions/decisions.json`: the
-  watchlist, a bias and priority per symbol, and price-level contingencies.
-  Code then clamps it to hard ceilings. [Details](#claude-research-layer-uses-the-claude-code-harness--no-api-key).
+- **Research layer** (`agent/`). `agy -p` (Antigravity / Gemini CLI, via
+  `agent/lib_agent.sh`) on a cron anchored to New York time, with web search
+  and Alpaca's MCP server. The server is registered without its trading
+  toolset, and each research cron's `--settings` policy denies shell execution
+  and admits only read-only market-data and news tools from it (seven at most).
+  It writes `decisions/decisions.json`: the watchlist, a bias and priority per
+  symbol, and price-level contingencies. Code then clamps it to hard ceilings.
+  [Details](#gemini--antigravity-research-layer-uses-the-agy-cli--no-api-key).
 - **Options sleeve** (`relay/csp_manager.py`). One SOXL cash-secured put a
   week, sized from its own reserve (20% of equity); the share book sizes off
   what is left.
-- **Video recap** (`briefing/`). After the close, Claude summarises the market
+- **Video recap** (`briefing/`). After the close, the research agent summarises the market
   day, and a language model turns that summary and the account's own numbers
   into a slide deck, a script and the YouTube title. One slide is a screenshot
   of the live dashboard, with its market candles and current prices.
@@ -84,7 +86,7 @@ presenter delivers an English video recap of what the book did.
   IBC), yfinance, pandas, NumPy, pydantic, SQLite. The local dashboard is the
   standard library's `http.server`; boto3 uploads to R2. Tested with pytest,
   linted with ruff.
-- **Decision layer:** the Claude Code CLI in headless mode (`claude -p`), the
+- **Decision layer:** the Antigravity / Gemini CLI in headless mode (`agy -p`, via `agent/lib_agent.sh`), the
   Alpaca MCP server (no trading toolset; the crons allow only its read-only
   data tools), cron with a New York-time wrapper (`cron/at_et.sh`).
 - **Web:** TypeScript, React 19, Vite, Tailwind CSS and TradingView
@@ -358,7 +360,7 @@ long-only: the originals' short signals mean "exit to flat" here.
 
 `decisions/decisions.json` sets `max_open_positions: 1` and `max_position` per
 symbol high enough (10000 for equities; ~10 for crypto in base units) that a
-full-balance entry isn't blocked. Claude's research sets `bias=long` on
+full-balance entry isn't blocked. The research agent sets `bias=long` on
 **multiple** candidates (each with a `priority`, higher = more preferred) and
 `flat` on the rest — the system watches the whole list but still holds **one**
 stock from the signals at a time (plus any shares the put sleeve was assigned,
@@ -392,36 +394,37 @@ exit signal (flatten manually if you want out sooner).
 |---|---|---|
 | **Signal path** (sigengine → relay) | **IBKR** (`ib_async`) primary, **yfinance** automatic fallback | Equities try IBKR first; if the Gateway is down or a symbol isn't subscribed, the engine falls back to yfinance for that poll so trading never stops. Crypto uses yfinance/Alpaca (IBKR crypto is Paxos-limited). Every fetched batch is cached in the SQLite bar cache. |
 | **Backtest** (`backtest/`) | **yfinance** / **cache** / **alpaca** / **ibkr** | `source="cache"` reads the SQLite bar cache (fast, no network); the engine fills it. Cache-sourced results match yfinance-direct exactly. |
-| **Claude research** (`agent/run_research.sh`) | **Alpaca MCP** + WebSearch | Pulls structured snapshots/news/movers via the Alpaca MCP tools, plus web search for macro/analyst context. |
+| **Gemini research** (`agent/run_research.sh`) | **Alpaca MCP** + web search | Pulls structured snapshots/news/movers via the Alpaca MCP tools, plus web search for macro/analyst context. |
 | **Order execution** (relay → Alpaca) | n/a | Just submits orders; Alpaca is the broker. |
 
-Alpaca's market-data API (snapshots, bars, quotes, trades, **news from Benzinga**, market movers, corporate actions, options, crypto, indices) is available to your paper keys and is exposed to Claude via the **Alpaca MCP** (below). Alpaca has no dedicated sentiment endpoint — Claude reads the news articles from `get_news` and scores sentiment itself.
+Alpaca's market-data API (snapshots, bars, quotes, trades, **news from Benzinga**, market movers, corporate actions, options, crypto, indices) is available to your paper keys and is exposed to Antigravity / Gemini via the **Alpaca MCP** (below). Alpaca has no dedicated sentiment endpoint — the research agent reads the news articles from `get_news` and scores sentiment itself.
 
-## Alpaca MCP (data tools for the Claude harness)
+## Alpaca MCP (data tools for the Antigravity / Gemini harness)
 
-The official [alpacahq/alpaca-mcp-server](https://github.com/alpacahq/alpaca-mcp-server) is registered with Claude Code at **user scope** with every toolset except `trading`, so no session can place an order through it; all orders go through the relay and its risk gate. The registration is not read-only as a whole: the `account` and `watchlists` toolsets include tools that change account settings and create, edit or delete watchlists. The unattended research crons therefore never get the whole server. Each `claude -p` call names the tools it may use in `--allowed-tools`, and the Alpaca tools on those lists are read-only market-data and news tools: seven in `agent/run_research.sh` (`get_stock_snapshot`, `get_stock_bars`, `get_crypto_snapshot`, `get_crypto_bars`, `get_news`, `get_market_movers`, `get_most_active_stocks`), at most seven in the others. To add it on a new machine:
+The official [alpacahq/alpaca-mcp-server](https://github.com/alpacahq/alpaca-mcp-server) is registered with Antigravity at **global scope** (`~/.gemini/config/mcp_config.json`) with every toolset except `trading`, so no session can place an order through it; all orders go through the relay and its risk gate. The registration is not read-only as a whole: the `account` and `watchlists` toolsets include tools that change account settings and create, edit or delete watchlists. The unattended research crons therefore never get the whole server. Each `agy -p` call via `agent/lib_agent.sh` passes an ephemeral `--settings` permission policy denying `command(*)` / `unsandboxed(*)` / `execute_url(*)` and allowlisting only read-only market-data and news MCP tools: seven in `agent/run_research.sh` (`get_stock_snapshot`, `get_stock_bars`, `get_crypto_snapshot`, `get_crypto_bars`, `get_news`, `get_market_movers`, `get_most_active_stocks`), at most seven in the others. To add it on a new machine:
 
 ```bash
-claude mcp add alpaca --scope user \
+agy mcp add \
   -e ALPACA_API_KEY="$(grep '^ALPACA_KEY=' .env | cut -d= -f2-)" \
   -e ALPACA_SECRET_KEY="$(grep '^ALPACA_SECRET=' .env | cut -d= -f2-)" \
   -e ALPACA_PAPER_TRADE=true \
   -e ALPACA_TOOLSETS=stock-data,crypto-data,options-data,news,account,watchlists,assets,corporate-actions,index-data \
-  -- /path/to/.venv/bin/alpaca-mcp-server
+  alpaca /path/to/.venv/bin/alpaca-mcp-server
 ```
 
-Verify with `claude mcp list` (look for `alpaca ... ✔ Connected`) and `/mcp` in the CLI.
-An interactive Claude Code session sees every registered tool, including the account and watchlist tools that write; the research crons can call only the read-only tools their `--allowed-tools` lists name. The research prompt (`agent/research_prompt.md`) instructs Claude to use them for price and news facts.
+Verify with `agy mcp list` and `/mcp` in the CLI.
+An interactive Antigravity session sees every registered tool, including the account and watchlist tools that write; the research crons can call only the read-only tools their `--settings` policy allowlists. The research prompt (`agent/research_prompt.md`) instructs the agent to use them for price and news facts.
 
-## Claude research layer (uses the Claude Code harness — no API key)
+## Gemini / Antigravity research layer (uses the `agy` CLI — no API key)
 
-The decision engine runs the **Claude Code CLI headless** (`claude -p`) with the
-WebSearch, WebFetch, Read and Write tools plus the read-only Alpaca MCP tools
-named [above](#alpaca-mcp-data-tools-for-the-claude-harness), so it uses your
-existing Claude Code auth — **no
-`ANTHROPIC_API_KEY` needed**. Claude web-researches the watchlist and writes
-`decisions/decisions.json`; a validator then clamps any over-limit values to the
-hard ceilings, and the relay's risk gate loads it as the trade allowlist/bias.
+The decision engine runs the **Antigravity CLI headless** (`agy -p`, via
+`agent/lib_agent.sh`) with web search, URL fetch, workspace read/write, and the
+read-only Alpaca MCP tools named [above](#alpaca-mcp-data-tools-for-the-antigravity--gemini-harness),
+so it uses your cached Antigravity OAuth login — **no `GEMINI_API_KEY` needed**
+(though `AGY_MODEL_PROVIDER=gemini` + `GEMINI_API_KEY` is also supported). The
+agent web-researches the watchlist and writes `decisions/decisions.json`; a
+validator then clamps any over-limit values to the hard ceilings, and the
+relay's risk gate loads it as the trade allowlist/bias.
 
 ```bash
 # Daily research (run ~15 min before market open) — full: mines new candidates,
@@ -494,12 +497,13 @@ machine ahead of New York, a US session's afternoon falls on the NEXT local
 calendar day, so a plain `1-5` in local time silently dropped two of every
 Friday's three intraday runs.
 
-Heads-up: `claude -p` must work non-interactively under cron (it uses your stored
-Claude Code auth, no TTY). Run each script once by hand first and check the
+Heads-up: `agy -p` must work non-interactively under cron (sign in once with
+an interactive `agy` session so credentials are cached, and ensure `~/.gemini/bin`
+is on cron's `PATH`). Run each script once by hand first and check the
 `agent/*.log` files to confirm headless auth works before relying on cron.
 
-The relay (`relay/risk_filter.py`) re-clamps everything in code, so Claude can
-only loosen within hard ceilings — it can never raise limits past
+The relay (`relay/risk_filter.py`) re-clamps everything in code, so the research
+agent can only loosen within hard ceilings — it can never raise limits past
 `max_position=10000` or `daily_loss_limit=0.05`. (`suggested_size` is not a lever at all: the book is all-in/all-out, so it is derived from `bias` as the engine's deploy fraction and any `size_cap` on a contingency is stripped.)
 
 ## IBKR data (IB Gateway)

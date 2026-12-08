@@ -162,8 +162,22 @@ if [[ "$MODE" == "check" ]]; then
     echo "watchdog: has never run a pass"
   fi
   echo "gpu: $(timeout 20 nvidia-smi --query-gpu=name,power.limit --format=csv,noheader 2>/dev/null || echo 'NOT VISIBLE (the recap render would fail)')"
-  exp="$(python3 -c 'import json,os,time; d=json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]["refreshTokenExpiresAt"]; print(f"{(d/1000-time.time())/86400:.1f} days")' 2>/dev/null)"
-  echo "claude login (research + recap): ${exp:-unknown} left"
+  harness="${AGENT_HARNESS:-agy}"
+  if [[ "$harness" == "claude" ]]; then
+    exp="$(python3 -c 'import json,os,time; d=json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]["refreshTokenExpiresAt"]; print(f"{(d/1000-time.time())/86400:.1f} days")' 2>/dev/null)"
+    echo "claude login (research + recap): ${exp:-unknown} left"
+  else
+    agy_bin="${AGY_BIN:-$(command -v agy 2>/dev/null || echo "$HOME/.gemini/bin/agy")}"
+    if [[ ! -x "$agy_bin" ]]; then
+      echo "agy CLI (research + recap): NOT FOUND ($agy_bin)"
+    elif [[ "${AGY_MODEL_PROVIDER:-}" == "gemini" && -n "${GEMINI_API_KEY:-}" ]]; then
+      echo "agy CLI (research + recap): GEMINI_API_KEY mode"
+    elif timeout 5 "$agy_bin" usage < /dev/null >/dev/null 2>&1; then
+      echo "agy CLI (research + recap): signed in ($agy_bin)"
+    else
+      echo "agy CLI (research + recap): NOT SIGNED IN (run '$agy_bin' interactively once to sign in)"
+    fi
+  fi
   ls "$HOLD_DIR" 2>/dev/null | sed 's/^/hold: /'
   exit 0
 fi

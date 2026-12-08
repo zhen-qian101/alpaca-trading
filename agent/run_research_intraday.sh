@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Lightweight INTRADAY refresh of decisions.json using the Claude Code harness.
-# Re-picks the single best long opportunity from the existing watchlist (does
-# NOT mine/prune the list — that's the daily job). Pair with a 5-min strategy so
-# the bias stays fresh intraday.
+# Lightweight INTRADAY refresh of decisions.json using the Antigravity / Gemini
+# CLI harness (`agy -p`; optional `AGENT_HARNESS=claude` rollback).
+# Re-picks the best long candidates from the existing watchlist (does NOT
+# mine/prune the list — that's the daily job).
 #
 # Usage:
 #   ./agent/run_research_intraday.sh                    # uses current watchlist
 #   ./agent/run_research_intraday.sh GOOG,NVDA,MSFT     # explicit list
 #
-# Cron (every 1 hour during the US session, 09:30-16:00 ET -> 14:30-21:00 UTC EDT):
-#   30 14-20 * * 1-5  cd <repo> && ./agent/run_research_intraday.sh >> agent/research_intraday.log 2>&1
+# Cron (via cron/at_et.sh at 10:00, 12:30, 15:00, 18:00 ET Mon-Fri):
+#   0 * * * * cd <repo> && ./cron/at_et.sh 10:00 1-5 ./agent/run_research_intraday.sh >> agent/research_intraday.log 2>&1
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=agent/lib_agent.sh
+source agent/lib_agent.sh
 
 # Default to the watchlist currently in decisions.json; fall back to the core 9.
 if [ -z "${1:-}" ]; then
@@ -66,20 +68,16 @@ BEFORE_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 # instant the agent errors, skipping the post-condition check below — which is
 # exactly the silent failure this is here to catch. The status is kept for the
 # log; the check that actually matters is whether the file moved.
+MCP_TOOLS="get_stock_snapshot,get_stock_bars,get_crypto_snapshot,get_crypto_bars,get_news"
 AGENT_STATUS=0
-claude -p "${PROMPT}" \
-  --allowed-tools WebSearch WebFetch Read Write \
-    mcp__alpaca__get_stock_snapshot \
-    mcp__alpaca__get_stock_bars \
-    mcp__alpaca__get_crypto_snapshot \
-    mcp__alpaca__get_crypto_bars \
-    mcp__alpaca__get_news \
-  --permission-mode acceptEdits \
-  --output-format text || AGENT_STATUS=$?
+run_agent_headless \
+  --mode intraday \
+  --prompt "${PROMPT}" \
+  --allow-mcp "${MCP_TOOLS}" || AGENT_STATUS=$?
 [ "$AGENT_STATUS" -eq 0 ] || echo "WARN: agent exited ${AGENT_STATUS}"
 
 # --- post-condition: did the agent actually refresh the live decision file? ---
-# Until 2026-08-19 this script ran `claude -p` and moved on. When that call
+# Until 2026-08-19 this script ran headless research and moved on. When that call
 # failed — an API error, a timeout, the DNS outage that killed the 20:00 ET run
 # on 2026-08-18 — `set -e` aborted BEFORE validate_decisions and rotate, and
 # nothing recorded it anywhere a human or the dashboard would look.
@@ -91,11 +89,11 @@ claude -p "${PROMPT}" \
 # log already shows it happening (more "refresh for" starts than "done"s).
 AFTER_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 if [ "$AFTER_MTIME" = "$BEFORE_MTIME" ]; then
-  echo "WARN: ${DECISION_FILE} was not rewritten — retrying the agent once"
-  claude -p "${PROMPT}" \
-    --allowed-tools WebSearch WebFetch Read Write \
-    --permission-mode acceptEdits \
-    --output-format text || true
+  echo "WARN: ${DECISION_FILE} was not rewritten — retrying the agent once without MCP"
+  run_agent_headless \
+    --mode intraday \
+    --prompt "${PROMPT}" \
+    --no-mcp || true
   AFTER_MTIME="$(stat -c %Y "$DECISION_FILE" 2>/dev/null || echo 0)"
 fi
 if [ "$AFTER_MTIME" = "$BEFORE_MTIME" ]; then

@@ -1,9 +1,9 @@
 """Pre-trade risk gate.
 
-Reads decisions/decisions.json (written by the Claude research agent in Phase 4)
+Reads decisions/decisions.json (written by the research agent in Phase 4)
 as an allowlist + per-symbol bias/sizing. If the file is missing or empty, the
-filter is permissive (so Phase 1 works without the Claude layer). All hard
-limits are enforced HERE in code — Claude can only loosen within these ceilings.
+filter is permissive (so Phase 1 works without the research layer). All hard
+limits are enforced HERE in code — the research agent can only loosen within these ceilings.
 
 Schema of decisions.json:
 {
@@ -349,7 +349,7 @@ def check(payload, account=None, positions=None) -> dict | None:
     #    the close submits; off it, RiskError and zero broker calls.
     watchlist = d.get("watchlist")
     if watchlist and payload.action == "buy" and payload.ticker not in watchlist:
-        raise RiskError(f"{payload.ticker} not in Claude allowlist {watchlist}")
+        raise RiskError(f"{payload.ticker} not in research allowlist {watchlist}")
 
     # 2. Bias (only enforced if declared). For a long-only EMA-cross strategy:
     #    - long  -> allow buys (new entries) and sells/closes (exits)
@@ -358,7 +358,7 @@ def check(payload, account=None, positions=None) -> dict | None:
     #    A bias of None (symbol not in bias map) means undeclared -> allow.
     #
     #    Crypto is EXEMPT from this gate entirely (2026-07-03): bias is set by
-    #    the Claude research cron, which only runs Mon-Fri (see crontab) — so a
+    #    the research cron, which only runs Mon-Fri (see crontab) — so a
     #    weekend BTC/USD buy signal would otherwise be blocked by Friday's
     #    stale bias with no way to refresh it until Monday. The EMA-cross entry
     #    signal itself already only fires on a fresh bullish cross (i.e. "we're

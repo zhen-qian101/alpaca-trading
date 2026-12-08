@@ -83,7 +83,7 @@ from .config import DECISIONS_FILE, JOURNAL_FILE
 # OPERATOR POLICY LIVES IN ITS OWN FILE, NOT IN decisions.json.
 #
 # decisions.json is rewritten WHOLESALE by the research harness several times a
-# day: agent/run_research.sh has `claude -p` write the file and
+# day: agent/run_research.sh has the headless agent (`agy -p`) write the file and
 # agent/validate_decisions.py then does path.write_text(json.dumps(cleaned)).
 # The research model has no reason to emit a `csp` block and no instruction to
 # preserve one, so a block placed there survives only until the next cron —

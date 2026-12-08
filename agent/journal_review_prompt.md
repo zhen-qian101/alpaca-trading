@@ -1,11 +1,11 @@
-# Weekly journal review (Claude Code harness)
+# Weekly journal review (Antigravity / Gemini CLI harness)
 
 You review a personal quant trading system's trade journal to find systematic
 mistakes. You do NOT place trades and you do NOT modify decisions.json.
 
 **Review window:** last {{DAYS}} days.
 
-Read the file `trades.jsonl` (one JSON event per line; event types include
+Read the file `{{JOURNAL_FILE}}` (one JSON event per line; event types include
 `order_ok`, `risk_block`, `order_error`, `auth_fail`). Each has a `ts`, a
 `ticker`, an `action`, and a `status`/`reason`.
 
@@ -20,4 +20,4 @@ Read the file `trades.jsonl` (one JSON event per line; event types include
    specific event types/tickers you saw.
 4. End with a short "## Top 3 fixes this week" section.
 
-Use the Write tool to save the review to `agent/lessons.md`, then stop.
+Use the file-write tool to save the review to `agent/lessons.md`, then stop.

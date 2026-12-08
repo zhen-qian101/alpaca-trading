@@ -40,6 +40,11 @@ agent/live_state.json
 # Worktrees created by the Claude Code harness
 .claude/worktrees/
 
+# Local-only Antigravity / Gemini machine rules & settings
+.agents/rules/local-ops.md
+.agents/settings.local.json
+.gemini/
+
 # Trade journal / logs
 *.jsonl
 logs/
