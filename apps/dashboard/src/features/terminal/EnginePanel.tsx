@@ -59,18 +59,18 @@ export function EnginePanel({ snapshot, stale }: { snapshot: SnapshotResponse | 
             </dl>
           </div>
           {engine.symbols.length > 0 ? (
-            <div className="border-t border-rule px-3.5 py-2.5">
-              <h3 className="m-0 text-xs font-semibold text-muted">Newest bar per symbol ({ZONES[zone].label})</h3>
-              <ul className="m-0 mt-1.5 grid list-none grid-cols-[repeat(auto-fill,minmax(11.5rem,1fr))] gap-1.5 p-0">
+            <div className="border-t border-rule px-5 py-3.5">
+              <h3 className="m-0 text-xs font-medium text-muted">Newest bar per symbol ({ZONES[zone].label})</h3>
+              <ul className="m-0 mt-2.5 grid list-none grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-2 p-0">
                 {pollOrder(engine.symbols).map((s) => {
                   const b = barStatus(s)
                   return (
                     <li
                       key={s.symbol}
                       data-polled={b.tone === 'off' ? 'false' : undefined}
-                      className={`flex items-baseline justify-between gap-2 rounded-[4px] border px-2 py-1 text-[0.8125rem] ${b.tone === 'lagging' ? 'border-warn' : 'border-rule'} ${b.tone === 'off' ? 'text-muted' : ''}`}
+                      className={`flex items-baseline justify-between gap-2 rounded-lg border px-3 py-1.5 text-[0.8125rem] ${b.tone === 'lagging' ? 'border-warn' : 'border-rule'} ${b.tone === 'off' ? 'text-muted' : ''}`}
                     >
-                      <span className={`sym mono ${b.tone === 'off' ? '' : 'font-bold'}`}>{s.symbol}</span>
+                      <span className={`sym mono ${b.tone === 'off' ? '' : 'font-semibold'}`}>{s.symbol}</span>
                       <span className="text-right text-xs">
                         <span className="mono">{formatDateTime(s.last_bar, zone)}</span>
                         <span className={`block ${b.tone === 'lagging' ? 'warn' : 'text-muted'}`}>{b.text}</span>
@@ -81,10 +81,6 @@ export function EnginePanel({ snapshot, stale }: { snapshot: SnapshotResponse | 
               </ul>
             </div>
           ) : null}
-          <p className="m-0 px-3.5 py-2 text-xs text-muted">
-            About one bar of lag on a single symbol is an expected transient; the engine re-pulls it at the end of the
-            poll.
-          </p>
           <details className="disclosure border-t border-rule">
             <summary>
               Engine log, last {engine.log_tail.length} {engine.log_tail.length === 1 ? 'line' : 'lines'}

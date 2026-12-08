@@ -97,10 +97,10 @@ export default function ChartCanvas({ symbol, data }: { symbol: string; data: Sy
 
   return (
     <>
-      <div className="px-3.5 pt-2">
+      <div className="px-5 pt-3">
         <Readout values={shown} zone={zone} />
       </div>
-      <div className="chart-host mt-1" ref={hostRef} role="img" aria-label={`${symbol} ${data.interval} candlestick chart`}>
+      <div className="chart-host mt-1.5" ref={hostRef} role="img" aria-label={`${symbol} ${data.interval} candlestick chart`}>
         {panes.map((p, i) => (
           <span key={i} className="chart-pane-label" style={{ top: p.top }}>
             {p.text}

@@ -60,18 +60,18 @@ export function readPalette(el: Element): ChartPalette {
   const css = getComputedStyle(el)
   const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
   return {
-    panel: v('--panel', '#132430'),
-    text: v('--ink', '#e4ecf0'),
-    muted: v('--muted', '#9db2bf'),
-    grid: v('--chart-grid', 'rgba(61,92,112,0.35)'),
-    rule: v('--rule', '#2b4556'),
-    ruleStrong: v('--rule-strong', '#3d5c70'),
-    up: v('--up', '#5ad39b'),
-    down: v('--down', '#ff8c8c'),
-    warn: v('--warn', '#f3a35c'),
-    info: v('--info', '#8fc1ff'),
-    fillBuy: v('--fill-buy', '#8fa2ff'),
-    fillSell: v('--fill-sell', '#d4a2ff'),
+    panel: v('--panel', '#0e0e11'),
+    text: v('--ink', '#f4f4f5'),
+    muted: v('--muted', '#8b8d98'),
+    grid: v('--chart-grid', 'rgba(255,255,255,0.045)'),
+    rule: v('--rule', 'rgba(255,255,255,0.08)'),
+    ruleStrong: v('--rule-strong', 'rgba(255,255,255,0.16)'),
+    up: v('--up', '#34d399'),
+    down: v('--down', '#f87171'),
+    warn: v('--warn', '#fbbf24'),
+    info: v('--info', '#93c5fd'),
+    fillBuy: v('--fill-buy', '#a5b4fc'),
+    fillSell: v('--fill-sell', '#d8b4fe'),
     fontFamily: v('--font-mono', 'ui-monospace, monospace'),
   }
 }
@@ -254,8 +254,8 @@ export class SignalChart {
         fontSize: 11,
         panes: { separatorColor: p.rule, separatorHoverColor: p.ruleStrong, enableResize: false },
       },
-      grid: { vertLines: { color: p.grid }, horzLines: { color: p.grid } },
-      rightPriceScale: { borderColor: p.rule, minimumWidth: 64 },
+      grid: { vertLines: { visible: false }, horzLines: { color: p.grid } },
+      rightPriceScale: { borderVisible: false, minimumWidth: 64 },
       timeScale: { borderColor: p.rule },
       crosshair: {
         vertLine: { color: p.muted, labelBackgroundColor: p.ruleStrong },

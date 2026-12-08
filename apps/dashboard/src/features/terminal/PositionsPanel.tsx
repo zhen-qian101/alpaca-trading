@@ -205,8 +205,9 @@ export function PositionsPanel({ snapshot, stale }: { snapshot: SnapshotResponse
           <TableScroll label="Open positions">
             <table className="tbl tbl--sticky-first">
               <caption className="sr-only">
-                Open share positions and the options sleeve. Room is how far price can fall before the stop for shares,
-                or before the put goes in the money for options.
+                Open share positions and the options sleeve. Stops are enforced by the engine at bar close, not resting
+                at the broker. Room is how far price can fall before the stop for shares, or before the put goes in the
+                money for options.
               </caption>
               <thead>
                 <tr>
@@ -239,10 +240,6 @@ export function PositionsPanel({ snapshot, stale }: { snapshot: SnapshotResponse
               <SleeveRows options={snapshot.options} />
             </table>
           </TableScroll>
-          <p className="m-0 px-3.5 py-2 text-xs text-muted">
-            Stops are enforced by the engine at bar close, not resting at the broker. Room is how far price can fall
-            before the stop (shares) or before the put goes in the money (options).
-          </p>
         </>
       )}
     </Panel>

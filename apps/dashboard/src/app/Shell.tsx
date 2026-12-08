@@ -187,37 +187,37 @@ export function Shell() {
         Skip to content
       </a>
       <header className="topbar">
-        <div className="mx-auto flex max-w-[96rem] flex-wrap items-center gap-x-3 px-4 sm:gap-x-5">
-          <Link to="/" className="wordmark flex min-h-12 items-center gap-2" aria-label="Alpaca Terminal home">
-            <span aria-hidden="true" className="inline-block size-2.5 rounded-[2px] bg-signal" />
+        <div className="mx-auto flex max-w-[78rem] flex-wrap items-center gap-x-4 px-5 py-2 sm:flex-nowrap sm:px-6">
+          <Link to="/" className="wordmark flex min-h-9 items-center gap-2" aria-label="Alpaca Terminal home">
+            <span aria-hidden="true" className="inline-block size-2 rounded-full bg-signal" />
             <span>
-              alpaca <span className="hidden text-muted sm:inline">terminal</span>
+              alpaca <span className="hidden font-normal text-muted sm:inline">terminal</span>
             </span>
           </Link>
-          <nav aria-label="Main" className="order-last -mx-3 flex w-full sm:order-none sm:mx-0 sm:w-auto">
+          <nav aria-label="Main" className="navpill order-last -mx-1 mt-1 flex w-full border-t border-rule pt-1.5 sm:order-none sm:mx-0 sm:mt-0 sm:w-auto sm:border-t-0 sm:pt-0">
             {NAV.map((item) => (
               <NavLink key={item.to} to={item.to} end={item.end} className="navlink">
                 {item.label}
               </NavLink>
             ))}
           </nav>
-          <div className="ml-auto flex min-h-12 items-center gap-1 sm:gap-2">
+          <div className="ml-auto flex min-h-9 items-center gap-2">
             <Fuse snapshot={snapshot} fetching={snapshotQuery.isFetching} />
             <ThemeToggle />
           </div>
         </div>
       </header>
-      <div className="mx-auto max-w-[96rem] px-4">
+      <div className="mx-auto max-w-[78rem] px-5 sm:px-6">
         <StatusBanner snapshot={snapshot} error={error} />
       </div>
-      <main id="main" tabIndex={-1} className="mx-auto max-w-[96rem] px-4 pt-4 pb-12 outline-none">
+      <main id="main" tabIndex={-1} className="mx-auto max-w-[78rem] px-5 pt-7 pb-16 outline-none sm:px-6">
         <Outlet />
       </main>
-      <footer className="mx-auto flex max-w-[96rem] flex-wrap justify-between gap-2 border-t border-rule px-4 py-4 text-xs text-muted">
-        <span>Read-only mirror of the home box. The only thing you can change here is the look sign-off.</span>
+      <footer className="mx-auto flex max-w-[78rem] flex-wrap justify-between gap-2 border-t border-rule px-5 py-5 text-xs text-muted sm:px-6">
+        <span>Read-only mirror of the home box.</span>
         {snapshot ? (
           <span className="mono">
-            publisher {snapshot.publisher.version} on {snapshot.publisher.host}
+            publisher {snapshot.publisher.version} · {snapshot.publisher.host}
           </span>
         ) : null}
       </footer>
