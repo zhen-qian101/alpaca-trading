@@ -1709,6 +1709,12 @@ def main() -> None:
             # per-clip mood keyframes retired). The writer's mood still shapes
             # the composer's performance text — just not the opening frame.
             day_kf = HB.day_keyframe(date, hostj)
+            from . import colab_worker as CW
+            CW.prewarm_host_clips(
+                scenes=scenes, decks=decks, langs=langs, desk_dg=desk_dg,
+                tmp=tmp, cfg=cfg, day_kf=day_kf, hostj=hostj,
+                host_path=host_path, host_tag=host_tag,
+                safe_fn=_safe, resume=resume)
             for sc in scenes:
                 sym = sc["symbol"]
                 sc["host"] = {}
