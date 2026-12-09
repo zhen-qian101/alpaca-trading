@@ -1,0 +1,1097 @@
+#!/usr/bin/env python3
+"""Offload host-mode Qwen3-TTS + LTX-2.3 clip generation to Google Colab.
+
+Uses the official ``google-colab-cli`` (``~/.local/bin/colab``) with isolated
+Application Default Credentials stored at ``~/.config/alpaca/colab/adc.json``
+(mode ``0600``), keeping the primary Colab subscriber's OAuth grant completely
+separate from local ``gcloud``, Antigravity CLI, broker keys, Ollama device
+keys, and YouTube upload credentials.
+
+Design invariants:
+1. **Local-only secrets stay local.** Only ``day_keyframe.png``, the presenter's
+   short voice-clone reference WAV, pure briefing render modules, and the text
+   prompts leave this host. Broker keys, ``127.0.0.1:8787`` ``desk_probe``,
+   Ollama cloud device keys, and ``briefing/.youtube/`` never touch Colab.
+2. **Guaranteed VM teardown.** Every allocated Colab session is wrapped in both
+   ``try ... finally: colab stop`` and an ``atexit`` guard so crashed or
+   interrupted runs never leak idle compute units.
+3. **Incremental per-clip persistence + automatic local fallback.** Each slide's
+   synthesised WAV/SRT and ``ltx_ia2v.mp4`` are downloaded and stamped with the
+   exact local ``host_briefing`` SHA-1 cache keys (``tkey`` / ``ckey``)
+   immediately upon completion. If Colab capacity is unavailable, credentials
+   are not yet configured, or a runtime is preempted mid-batch, ``generate.py``
+   seamlessly renders only the remaining uncached clips on the local GPU.
+
+CLI usage:
+    .venv/bin/python -m briefing.colab_worker auth              # interactive 1-step OAuth
+    .venv/bin/python -m briefing.colab_worker auth --print-url  # step 1: print consent URL
+    .venv/bin/python -m briefing.colab_worker auth --code CODE  # step 2: save ADC + verify
+    .venv/bin/python -m briefing.colab_worker status            # whoami + compute units + sessions
+    .venv/bin/python -m briefing.colab_worker smoke --gpu A100  # 30s GPU allocate + nvidia-smi + stop
+    .venv/bin/python -m briefing.colab_worker stop-all          # stop any active sessions
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT / "briefing" / "config.json"
+
+# Pinned revisions matching local /mnt/sandisk/ComfyUI-h3 production server.
+COMFYUI_REPO = "https://github.com/comfyanonymous/ComfyUI.git"
+COMFYUI_COMMIT = "b1693ecba9f5b65f8c80ab36b195ab963ec92413"  # v0.30.0
+KJNODES_REPO = "https://github.com/kijai/ComfyUI-KJNodes.git"
+KJNODES_COMMIT = "60cd6bc1870db94c6eeb05fbe455147a8e91c4e9"
+
+# Public, ungated Hugging Face artifacts verified byte-for-byte against local NVMe.
+LTX_WEIGHTS = [
+    (
+        "Lightricks/LTX-2.3-fp8",
+        "ltx-2.3-22b-dev-fp8.safetensors",
+        "checkpoints/ltx-2.3-22b-dev-fp8.safetensors",
+        29_145_431_166,
+    ),
+    (
+        "Comfy-Org/ltx-2",
+        "split_files/text_encoders/gemma_3_12B_it_fp4_mixed.safetensors",
+        "text_encoders/gemma_3_12B_it_fp4_mixed.safetensors",
+        9_447_702_218,
+    ),
+    (
+        "Kijai/LTX2.3_comfy",
+        "loras/ltx-2.3-22b-distilled-1.1_lora-dynamic_fro09_avg_rank_111_bf16.safetensors",
+        "loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors",
+        2_741_024_390,
+    ),
+    (
+        "AviadDahan/LTX-2.3-ID-LoRA-TalkVid-3K",
+        "lora_weights.safetensors",
+        "loras/ltx-2.3-id-lora-talkvid-3k.safetensors",
+        1_157_884_304,
+    ),
+    (
+        "Kijai/LTX2.3_comfy",
+        "loras/LTX-2.3-OmniNFT-RL-Lora_bf16.safetensors",
+        "loras/LTX-2.3-OmniNFT-RL-Lora_bf16.safetensors",
+        616_948_520,
+    ),
+    (
+        "Lightricks/LTX-2.3",
+        "ltx-2.3-spatial-upscaler-x2-1.1.safetensors",
+        "latent_upscale_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors",
+        995_743_560,
+    ),
+]
+
+PUBLIC_SCOPES = [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/colaboratory",
+    "https://www.googleapis.com/auth/drive.file",
+]
+REMOTE_REDIRECT_URI = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
+
+# Active sessions tracked for emergency atexit teardown.
+_ACTIVE_SESSIONS: list[tuple[dict, str]] = []
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def ccfg(cfg: dict | None = None) -> dict:
+    """Normalised ``colab`` configuration block with environment overrides."""
+    raw = dict(((cfg or {}).get("colab") or {}))
+    env_on = os.environ.get("BRIEFING_COLAB")
+    if env_on is not None:
+        enabled = env_on.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        enabled = bool(raw.get("enabled", True))
+    gpu = os.environ.get("BRIEFING_COLAB_GPU") or raw.get("gpu", "A100")
+    return {
+        "enabled": enabled,
+        "cli": Path(raw.get("cli", "~/.local/bin/colab")).expanduser(),
+        "cli_python": Path(
+            raw.get("cli_python", "~/.local/share/colab-cli/bin/python")
+        ).expanduser(),
+        "adc_file": Path(
+            raw.get("adc_file", "~/.config/alpaca/colab/adc.json")
+        ).expanduser(),
+        "state_file": Path(
+            raw.get("state_file", "~/.config/alpaca/colab/sessions.json")
+        ).expanduser(),
+        "gpu": str(gpu).strip().upper(),
+        "fallback_gpus": [
+            str(g).strip().upper() for g in raw.get("fallback_gpus", ["L4"]) if g
+        ],
+        "high_mem": bool(raw.get("high_mem", True)),
+        "fallback_local": bool(raw.get("fallback_local", True)),
+        "exec_timeout_s": int(raw.get("exec_timeout_s", 5400)),
+    }
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
+
+
+def _write_private_json(path: Path, payload: dict) -> None:
+    _ensure_private_dir(path.parent)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def _colab_env(cc: dict) -> dict[str, str]:
+    env = dict(os.environ)
+    env["GOOGLE_APPLICATION_CREDENTIALS"] = str(cc["adc_file"])
+    env["CLOUDSDK_CONFIG"] = str(cc["adc_file"].parent / "gcloud")
+    return env
+
+
+def _run_colab(
+    cc: dict,
+    args: list[str],
+    *,
+    timeout: float | None = 300,
+    stream: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess:
+    """Invoke ``colab --config <state_file> --auth=adc <args...>``."""
+    _ensure_private_dir(cc["state_file"].parent)
+    cmd = [
+        str(cc["cli"]),
+        "--config",
+        str(cc["state_file"]),
+        "--auth=adc",
+        *args,
+    ]
+    if stream:
+        proc = subprocess.run(cmd, env=_colab_env(cc), timeout=timeout)
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"colab {' '.join(args[:2])} exited {proc.returncode}")
+        return proc
+    proc = subprocess.run(
+        cmd,
+        env=_colab_env(cc),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr.strip() or proc.stdout.strip())[-500:]
+        raise RuntimeError(
+            f"colab {' '.join(args[:2])} failed (exit {proc.returncode}): {detail}"
+        )
+    return proc
+
+
+def _stop_session(cc: dict, session_name: str, log: Callable[[str], None] = print) -> None:
+    """Release a Colab session VM safely (idempotent)."""
+    try:
+        _run_colab(cc, ["stop", "-s", session_name], timeout=90, check=False)
+        log(f"  [colab] stopped session {session_name}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  [colab] WARNING: stop {session_name} raised {type(exc).__name__}: {exc}")
+    finally:
+        for item in list(_ACTIVE_SESSIONS):
+            if item[1] == session_name:
+                _ACTIVE_SESSIONS.remove(item)
+
+
+def _atexit_cleanup() -> None:
+    for cc, session_name in list(_ACTIVE_SESSIONS):
+        _stop_session(cc, session_name)
+
+
+atexit.register(_atexit_cleanup)
+
+
+def _allocate_session(
+    cc: dict, session_name: str, log: Callable[[str], None] = print
+) -> str:
+    """Provision a Colab GPU VM, trying ``gpu`` then ``fallback_gpus``."""
+    candidates = [cc["gpu"]] + [
+        g for g in cc["fallback_gpus"] if g != cc["gpu"]
+    ]
+    errors: list[str] = []
+    for gpu in candidates:
+        args = ["new", "-s", session_name, "--gpu", gpu]
+        # Per `colab new -h`, --high-mem is ignored/unsupported on single-shape L4.
+        if cc["high_mem"] and gpu not in ("L4",):
+            args.append("--high-mem")
+        log(f"  [colab] requesting {gpu} runtime ({session_name}) …")
+        proc = _run_colab(cc, args, timeout=240, check=False)
+        if proc.returncode == 0:
+            _ACTIVE_SESSIONS.append((cc, session_name))
+            log(f"  [colab] allocated {gpu} runtime ({session_name})")
+            return gpu
+        detail = (proc.stderr.strip() or proc.stdout.strip())[-300:]
+        errors.append(f"{gpu}: exit {proc.returncode} ({detail})")
+        log(f"  [colab] {gpu} unavailable: {detail}")
+    raise RuntimeError("no Colab GPU available — " + "; ".join(errors))
+
+
+def _atomic_download(cc: dict, session_name: str, remote_path: str, dest: Path) -> None:
+    """Download ``remote_path`` via ``colab download`` into ``dest`` atomically."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    part.unlink(missing_ok=True)
+    try:
+        _run_colab(
+            cc,
+            ["download", "-s", session_name, remote_path, str(part)],
+            timeout=600,
+            check=True,
+        )
+        if not part.exists() or part.stat().st_size == 0:
+            raise RuntimeError(f"downloaded empty file from {remote_path}")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Remote scripts executed inside the Colab VM
+# ---------------------------------------------------------------------------
+
+_REMOTE_TTS_SCRIPT = r"""
+import gc
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+WORK = Path("/content/work")
+if WORK.exists():
+    shutil.rmtree(WORK)
+WORK.mkdir(parents=True)
+with tarfile.open("/content/bundle.tar.gz", "r:gz") as tf:
+    tf.extractall(WORK)
+
+smi = subprocess.run(
+    ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+    capture_output=True, text=True,
+)
+free_gb = shutil.disk_usage("/content").free / (1024 ** 3)
+print(f"  [colab-vm] GPU: {smi.stdout.strip() or 'unknown'} | free disk: {free_gb:.1f} GiB", flush=True)
+if free_gb < 52.0:
+    raise SystemExit(f"insufficient Colab disk ({free_gb:.1f} GiB < 52 GiB required)")
+
+manifest = json.loads((WORK / "inputs" / "jobs.json").read_text())
+tts_jobs = [j for j in manifest["jobs"] if j["need_tts"]]
+if tts_jobs:
+    qvenv = Path("/content/qwen_venv")
+    if not qvenv.exists():
+        print("  [colab-tts] creating isolated Qwen3-TTS venv …", flush=True)
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(qvenv)], check=True)
+        subprocess.run(
+            [str(qvenv / "bin" / "pip"), "install", "-q",
+             "qwen-tts==0.1.1", "soundfile", "huggingface_hub[hf_transfer]"],
+            check=True,
+        )
+    os.environ["QWEN_TTS_PYTHON"] = str(qvenv / "bin" / "python")
+    os.environ["HF_HOME"] = "/content/qwen_hf_cache"
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    sys.path.insert(0, str(WORK))
+    from briefing.host_narration import synth_host_audio
+
+    out_dir = WORK / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    host_json = WORK / "briefing" / "host_colab.json"
+    for j in tts_jobs:
+        sid = j["safe_id"]
+        wav = WORK / "inputs" / f"audio_{sid}.wav"
+        srt = WORK / "inputs" / f"audio_{sid}.srt"
+        print(f"  [colab-tts] synthesising {j['id']} ({j['lang']}) …", flush=True)
+        dur = synth_host_audio(j["line"], wav, srt, j["lang"], host_json=host_json)
+        shutil.copy2(wav, out_dir / wav.name)
+        shutil.copy2(srt, out_dir / srt.name)
+        print(f"  [colab-tts] {j['id']} -> {dur:.2f}s", flush=True)
+
+    shutil.rmtree("/content/qwen_hf_cache", ignore_errors=True)
+    gc.collect()
+"""
+
+
+def _build_remote_comfy_setup_script() -> str:
+    return f"""
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+COMFY = Path("/content/ComfyUI")
+if not COMFY.exists():
+    print("  [colab-comfy] cloning ComfyUI ({COMFYUI_COMMIT[:10]}) …", flush=True)
+    subprocess.run(["git", "clone", "--filter=blob:none", "-q", {COMFYUI_REPO!r}, str(COMFY)], check=True)
+    subprocess.run(["git", "-C", str(COMFY), "checkout", "-q", {COMFYUI_COMMIT!r}], check=True)
+
+kj = COMFY / "custom_nodes" / "ComfyUI-KJNodes"
+if not kj.exists():
+    print("  [colab-comfy] cloning ComfyUI-KJNodes ({KJNODES_COMMIT[:10]}) …", flush=True)
+    subprocess.run(["git", "clone", "--filter=blob:none", "-q", {KJNODES_REPO!r}, str(kj)], check=True)
+    subprocess.run(["git", "-C", str(kj), "checkout", "-q", {KJNODES_COMMIT!r}], check=True)
+
+cvenv = Path("/content/comfy_venv")
+if not cvenv.exists():
+    print("  [colab-comfy] installing ComfyUI runtime dependencies …", flush=True)
+    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(cvenv)], check=True)
+    reqs = []
+    for rf in (COMFY / "requirements.txt", kj / "requirements.txt"):
+        for ln in rf.read_text().splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            pkg = s.split("=")[0].split(">")[0].split("<")[0].split("~")[0].strip().lower()
+            if pkg in ("torch", "torchvision", "torchaudio"):
+                continue
+            reqs.append(s)
+    filtered = Path("/content/comfy_reqs.txt")
+    filtered.write_text("\\n".join(reqs) + "\\n")
+    subprocess.run(
+        [str(cvenv / "bin" / "pip"), "install", "-q", "-r", str(filtered),
+         "soundfile", "huggingface_hub[hf_transfer]"],
+        check=True,
+    )
+
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+WEIGHTS = {LTX_WEIGHTS!r}
+
+stop_hb = threading.Event()
+def _hb():
+    t0 = time.time()
+    while not stop_hb.wait(20.0):
+        print(f"  [colab-weights] downloading checkpoints … {{int(time.time() - t0)}}s", flush=True)
+
+hb_thread = threading.Thread(target=_hb, daemon=True)
+hb_thread.start()
+try:
+    dl_code = '''
+import os, shutil
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+models_root = Path("/content/ComfyUI/models")
+weights = ''' + repr(WEIGHTS) + '''
+for repo_id, hf_path, rel_dest, expected_bytes in weights:
+    dest = models_root / rel_dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size == expected_bytes:
+        continue
+    print(f"  [colab-weights] pulling {{dest.name}} ({{expected_bytes / 1e9:.2f}} GB) from {{repo_id}} …", flush=True)
+    cached = Path(hf_hub_download(repo_id=repo_id, filename=hf_path, cache_dir="/content/hf_dl_cache"))
+    actual = cached.stat().st_size
+    if actual != expected_bytes:
+        raise RuntimeError(f"size mismatch for {{dest.name}}: got {{actual}}, expected {{expected_bytes}}")
+    shutil.move(str(cached.resolve()), str(dest))
+    shutil.rmtree("/content/hf_dl_cache", ignore_errors=True)
+'''
+    subprocess.run([str(cvenv / "bin" / "python"), "-u", "-c", dl_code], check=True)
+finally:
+    stop_hb.set()
+
+sys.path.insert(0, "/content/work")
+import json
+from briefing import h3 as H3
+cfg = json.loads(Path("/content/work/briefing/config.json").read_text())
+if not H3.ensure_server(cfg):
+    raise SystemExit("ComfyUI :8189 failed to start on Colab VM")
+print("  [colab-comfy] ComfyUI :8189 ready", flush=True)
+"""
+
+
+def _build_remote_render_one_script(safe_id: str) -> str:
+    return f"""
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+WORK = Path("/content/work")
+sys.path.insert(0, str(WORK))
+from briefing.ltx_story import guide_frames
+from briefing.h3_lipsync_score import score as lipsync_score
+
+def _gate_verdict(s: dict):
+    if "gape_rng" not in s:
+        return False, -1.0, -1.0, f"unscorable clip (faces={{s.get('faces', 0)}})"
+    travel = s["gape_rng"]
+    win_min = s.get("gape_win_min", -1.0)
+    if travel < 0.035:
+        return False, travel, win_min, f"DEAD MOUTH (travel {{travel:.3f}} < 0.035)"
+    if win_min < 0.02:
+        return False, travel, win_min, f"MID-CLIP FREEZE (window {{win_min:.3f}} < 0.020)"
+    return True, travel, win_min, ""
+
+manifest = json.loads((WORK / "inputs" / "jobs.json").read_text())
+locked = manifest["locked"]
+qc_seeds = int(manifest["qc_seeds"])
+job = next(j for j in manifest["jobs"] if j["safe_id"] == {safe_id!r})
+
+wav = WORK / "inputs" / f"audio_{{job['safe_id']}}.wav"
+kf = WORK / "inputs" / "day_keyframe.png"
+outdir = WORK / "out" / job["safe_id"]
+outdir.mkdir(parents=True, exist_ok=True)
+mp4 = outdir / "ltx_ia2v.mp4"
+
+cvenv_py = "/content/comfy_venv/bin/python"
+dur_out = subprocess.check_output(
+    [cvenv_py, "-c",
+     "import soundfile as sf, sys; x, sr = sf.read(sys.argv[1]); print(len(x)/sr)",
+     str(wav)],
+    text=True,
+).strip()
+secs = float(dur_out)
+guides_out = subprocess.check_output(
+    [cvenv_py, "-c",
+     "import sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
+     "from briefing.ltx_story import guide_frames; "
+     "print(','.join(str(f) for f in guide_frames(Path(sys.argv[1]))))",
+     str(wav)],
+    text=True,
+).strip()
+
+best_rank, best_travel, best_win, best_bytes, best_seed = (-1.0, -1.0), -1.0, -1.0, None, locked["seed"]
+seeds = [int(locked["seed"]) + i for i in range(qc_seeds)]
+
+for attempt, seed in enumerate(seeds):
+    mp4.unlink(missing_ok=True)
+    stop_hb = threading.Event()
+    t0 = time.time()
+    def _hb():
+        while not stop_hb.wait(20.0):
+            print(f"  [colab-ltx] {{job['id']}} (seed {{seed}}): sampling … {{int(time.time() - t0)}}s", flush=True)
+    th = threading.Thread(target=_hb, daemon=True)
+    th.start()
+    try:
+        r = subprocess.run(
+            [cvenv_py, "-u", "-m", "briefing.ltx_ia2v_probe",
+             "--image", str(kf), "--audio", str(wav),
+             "--seconds", f"{{secs:.2f}}",
+             "--width", str(locked["width"]), "--height", str(locked["height"]),
+             "--seed", str(seed),
+             "--img-strength", str(locked["img_strength"]),
+             "--id-lora", str(locked["id_lora"]),
+             "--img-compression", str(locked["img_compression"]),
+             "--nag-scale", str(locked["nag_scale"]),
+             "--guides", guides_out, "--guide-strength", str(locked["guide_strength"]),
+             "--omni-lora", str(locked.get("omni_lora", 0.0)),
+             "--prompt", job["prompt"], "--out", str(outdir)],
+            cwd=str(WORK), capture_output=True, text=True,
+        )
+    finally:
+        stop_hb.set()
+    if r.returncode != 0 or not mp4.exists():
+        tail = (r.stdout.strip() or r.stderr.strip())[-400:]
+        raise SystemExit(f"ltx_ia2v_probe failed for {{job['id']}} (exit {{r.returncode}}): {{tail}}")
+
+    sc_raw = subprocess.check_output(
+        [cvenv_py, "-c",
+         "import json, sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
+         "from briefing.h3_lipsync_score import score; "
+         "print(json.dumps(score(Path(sys.argv[1]), Path(sys.argv[2]))))",
+         str(mp4), str(wav)],
+        text=True,
+    ).strip().splitlines()[-1]
+    ok, travel, win_min, why = _gate_verdict(json.loads(sc_raw))
+    if ok:
+        (outdir / "qc.json").write_text(json.dumps({{
+            "ok": True, "travel": travel, "win_min": win_min,
+            "seed": seed, "best_effort": False,
+        }}))
+        print(f"  [colab-ltx] {{job['id']}}: QC ok (seed={{seed}}, travel={{travel:.3f}}, win={{win_min:.3f}})", flush=True)
+        sys.exit(0)
+    rank = (win_min, travel)
+    if rank > best_rank:
+        best_rank, best_travel, best_win, best_seed = rank, travel, win_min, seed
+        best_bytes = mp4.read_bytes()
+    print(f"  [colab-ltx] {{job['id']}}: {{why}} (seed={{seed}})", flush=True)
+
+if best_bytes is not None:
+    mp4.write_bytes(best_bytes)
+(outdir / "qc.json").write_text(json.dumps({{
+    "ok": False, "travel": best_travel, "win_min": best_win,
+    "seed": best_seed, "best_effort": True,
+}}))
+print(f"  [colab-ltx] WARNING: {{job['id']}} shipped best-effort seed={{best_seed}} (travel={{best_travel:.3f}})", flush=True)
+"""
+
+
+# ---------------------------------------------------------------------------
+# Batch pre-warmer hooked into briefing/generate.py
+# ---------------------------------------------------------------------------
+
+def prewarm_host_clips(
+    *,
+    scenes: list[dict],
+    decks: dict[str, dict],
+    langs: list[str],
+    desk_dg: dict | None,
+    tmp: Path,
+    cfg: dict,
+    day_kf: Path,
+    hostj: dict,
+    host_path: Path,
+    host_tag: str,
+    safe_fn: Callable[[str], str],
+    resume: bool = True,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Batch-render uncached host WAVs + raw LTX-2.3 clips on Google Colab.
+
+    Returns ``True`` if Colab handled all requested items (or nothing was
+    needed), ``False`` if it degraded to local fallback for any remaining items.
+    """
+    from . import host_briefing as HB
+
+    cc = ccfg(cfg)
+    if not cc["enabled"]:
+        return True
+    if HB.audio_mode() != "pinned":
+        log("  [colab] audio_mode != 'pinned' — skipping Colab offload")
+        return False
+
+    # Collect ordered slide tasks matching generate.py's exact naming & keys.
+    slide_syms = [sc["symbol"] for sc in scenes]
+    if desk_dg:
+        slide_syms.append("DESK")
+
+    jobs: list[dict] = []
+    for sym in slide_syms:
+        is_desk = sym == "DESK"
+        base_sym = "DESK" if is_desk else safe_fn(sym)
+        for lang in langs:
+            beat = (decks.get(lang) or {}).get(sym)
+            if beat is None:
+                continue
+            sfx = "" if lang == "en" else "_zh"
+            safe_id = f"{base_sym}{sfx}"
+            wav = tmp / f"audio_{safe_id}.wav"
+            srt = tmp / f"audio_{safe_id}.srt"
+            tmeta = wav.with_suffix(".meta.json")
+            tkey = HB._sha(lang, beat["line"], HB.tts_version(lang), host_tag)
+            tts_cached = bool(
+                resume and wav.exists() and srt.exists() and HB.cache_ok(tmeta, tkey)
+            )
+
+            outdir = tmp / f"host_{safe_id}"
+            # Always compose/cache prompt locally so Ollama cloud keys stay local.
+            prompt = HB.prepare_clip_prompt(beat, outdir, cfg, lang=lang, host=hostj)
+
+            mp4 = outdir / "ltx_ia2v.mp4"
+            cmeta = outdir / "ltx_ia2v.meta.json"
+            clip_cached = False
+            if tts_cached and resume and mp4.exists():
+                ckey = HB._sha(
+                    wav,
+                    prompt,
+                    day_kf,
+                    json.dumps(HB.LOCKED, sort_keys=True),
+                    (hostj or {}).get("name", ""),
+                )
+                clip_cached = HB.cache_ok(cmeta, ckey)
+
+            if tts_cached and clip_cached:
+                continue
+            jobs.append(
+                {
+                    "id": sym,
+                    "safe_id": safe_id,
+                    "lang": lang,
+                    "line": beat["line"],
+                    "prompt": prompt,
+                    "need_tts": not tts_cached,
+                    "need_clip": not clip_cached,
+                    "wav": wav,
+                    "srt": srt,
+                    "tmeta": tmeta,
+                    "tkey": tkey,
+                    "outdir": outdir,
+                    "mp4": mp4,
+                    "cmeta": cmeta,
+                }
+            )
+
+    if not jobs:
+        log("  [colab] all host audio + LTX clips already cached locally — 0 units used")
+        return True
+
+    if not cc["cli"].is_file():
+        msg = f"colab CLI not found at {cc['cli']}"
+        if cc["fallback_local"]:
+            log(f"  [colab] {msg} — falling back to local GPU")
+            return False
+        raise SystemExit(f"  [colab] {msg}")
+
+    if not cc["adc_file"].is_file():
+        msg = (
+            f"no credentials at {cc['adc_file']} "
+            "(run `.venv/bin/python -m briefing.colab_worker auth`)"
+        )
+        if cc["fallback_local"]:
+            log(f"  [colab] {msg} — rendering locally")
+            return False
+        raise SystemExit(f"  [colab] {msg}")
+
+    session_name = f"alpaca-briefing-{os.getpid()}-{int(time.time()) % 100000}"
+    allocated = False
+    try:
+        _allocate_session(cc, session_name, log=log)
+        allocated = True
+
+        with tempfile.TemporaryDirectory(prefix="alpaca_colab_") as stage_raw:
+            stage = Path(stage_raw)
+            bdir = stage / "briefing"
+            (bdir / "assets" / "models").mkdir(parents=True, exist_ok=True)
+            (bdir / "__init__.py").write_text("")
+
+            for mod in (
+                "voice.py",
+                "host_narration.py",
+                "ltx_story.py",
+                "ltx_ia2v_probe.py",
+                "h3.py",
+                "h3_lipsync_score.py",
+            ):
+                shutil.copy2(ROOT / "briefing" / mod, bdir / mod)
+            shutil.copy2(
+                ROOT / "briefing" / "assets" / "models" / "yunet.onnx",
+                bdir / "assets" / "models" / "yunet.onnx",
+            )
+
+            # Minimal remote config pointing only at the Colab VM's ComfyUI.
+            (bdir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "host": {"host_json": "host_colab.json"},
+                        "h3": {
+                            "dir": "/content/ComfyUI",
+                            "python": "/content/comfy_venv/bin/python",
+                            "host": "127.0.0.1",
+                            "port": 8189,
+                            "start_timeout_s": 360,
+                            "gen_timeout_s": 2400,
+                        },
+                    },
+                    indent=1,
+                )
+            )
+
+            vcfg = dict((hostj or {}).get("voice") or {})
+            host_colab: dict = {"name": (hostj or {}).get("name", ""), "voice": {}}
+            if any(j["need_tts"] for j in jobs):
+                ref_rel = vcfg.get("clone_ref")
+                if not ref_rel or not (ROOT / ref_rel).is_file():
+                    raise RuntimeError(f"presenter clone_ref missing: {ref_rel}")
+                shutil.copy2(ROOT / ref_rel, bdir / "assets" / "colab_clone_ref.wav")
+                host_colab["voice"] = {
+                    "engine": vcfg.get("engine", "qwen3-tts"),
+                    "clone_model": vcfg.get(
+                        "clone_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+                    ),
+                    "clone_ref": "briefing/assets/colab_clone_ref.wav",
+                    "clone_ref_text": vcfg.get("clone_ref_text", ""),
+                }
+                if vcfg.get("clone_ref_zh") and (ROOT / vcfg["clone_ref_zh"]).is_file():
+                    shutil.copy2(
+                        ROOT / vcfg["clone_ref_zh"],
+                        bdir / "assets" / "colab_clone_ref_zh.wav",
+                    )
+                    host_colab["voice"]["clone_ref_zh"] = (
+                        "briefing/assets/colab_clone_ref_zh.wav"
+                    )
+                    host_colab["voice"]["clone_ref_text_zh"] = vcfg.get(
+                        "clone_ref_text_zh", ""
+                    )
+            (bdir / "host_colab.json").write_text(
+                json.dumps(host_colab, ensure_ascii=False, indent=1)
+            )
+
+            idir = stage / "inputs"
+            idir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(day_kf, idir / "day_keyframe.png")
+            for j in jobs:
+                if not j["need_tts"] and j["wav"].is_file():
+                    shutil.copy2(j["wav"], idir / f"audio_{j['safe_id']}.wav")
+
+            serial_jobs = [
+                {
+                    "id": j["id"],
+                    "safe_id": j["safe_id"],
+                    "lang": j["lang"],
+                    "line": j["line"],
+                    "prompt": j["prompt"],
+                    "need_tts": j["need_tts"],
+                    "need_clip": j["need_clip"],
+                }
+                for j in jobs
+            ]
+            (idir / "jobs.json").write_text(
+                json.dumps(
+                    {
+                        "jobs": serial_jobs,
+                        "locked": HB.LOCKED,
+                        "qc_seeds": HB.QC_SEEDS,
+                    },
+                    ensure_ascii=False,
+                    indent=1,
+                )
+            )
+
+            bundle = stage / "bundle.tar.gz"
+            with tarfile.open(bundle, "w:gz") as tf:
+                tf.add(bdir, arcname="briefing")
+                tf.add(idir, arcname="inputs")
+
+            log(
+                f"  [colab] uploading job bundle ({bundle.stat().st_size / 1e6:.2f} MB, "
+                f"{len(jobs)} slide(s)) …"
+            )
+            _run_colab(
+                cc,
+                ["upload", "-s", session_name, str(bundle), "/content/bundle.tar.gz"],
+                timeout=300,
+            )
+
+            # Phase 1: unpack + synthesise any uncached Qwen3-TTS audio tracks.
+            tts_script = stage / "remote_tts.py"
+            tts_script.write_text(_REMOTE_TTS_SCRIPT)
+            _run_colab(
+                cc,
+                ["exec", "-s", session_name, "--timeout", "0", "-f", str(tts_script)],
+                timeout=cc["exec_timeout_s"],
+                stream=True,
+            )
+            for j in jobs:
+                if j["need_tts"]:
+                    _atomic_download(
+                        cc,
+                        session_name,
+                        f"/content/work/out/audio_{j['safe_id']}.wav",
+                        j["wav"],
+                    )
+                    _atomic_download(
+                        cc,
+                        session_name,
+                        f"/content/work/out/audio_{j['safe_id']}.srt",
+                        j["srt"],
+                    )
+                    HB.cache_write(j["tmeta"], j["tkey"], via="colab")
+
+            # Phase 2: bootstrap ComfyUI + pull verified public LTX-2.3 weights.
+            clip_jobs = [j for j in jobs if j["need_clip"]]
+            if clip_jobs:
+                setup_script = stage / "remote_comfy_setup.py"
+                setup_script.write_text(_build_remote_comfy_setup_script())
+                _run_colab(
+                    cc,
+                    [
+                        "exec",
+                        "-s",
+                        session_name,
+                        "--timeout",
+                        "0",
+                        "-f",
+                        str(setup_script),
+                    ],
+                    timeout=cc["exec_timeout_s"],
+                    stream=True,
+                )
+
+                # Phase 3: render one clip at a time & persist immediately so
+                # partial progress survives any late preemption.
+                for idx, j in enumerate(clip_jobs, 1):
+                    log(
+                        f"  [colab] rendering clip {idx}/{len(clip_jobs)}: "
+                        f"{j['id']} ({j['lang']}) …"
+                    )
+                    one_script = stage / f"remote_render_{j['safe_id']}.py"
+                    one_script.write_text(_build_remote_render_one_script(j["safe_id"]))
+                    _run_colab(
+                        cc,
+                        [
+                            "exec",
+                            "-s",
+                            session_name,
+                            "--timeout",
+                            "0",
+                            "-f",
+                            str(one_script),
+                        ],
+                        timeout=cc["exec_timeout_s"],
+                        stream=True,
+                    )
+                    qc_local = stage / f"qc_{j['safe_id']}.json"
+                    _atomic_download(
+                        cc,
+                        session_name,
+                        f"/content/work/out/{j['safe_id']}/qc.json",
+                        qc_local,
+                    )
+                    _atomic_download(
+                        cc,
+                        session_name,
+                        f"/content/work/out/{j['safe_id']}/ltx_ia2v.mp4",
+                        j["mp4"],
+                    )
+                    qc = json.loads(qc_local.read_text())
+                    ckey = HB._sha(
+                        j["wav"],
+                        j["prompt"],
+                        day_kf,
+                        json.dumps(HB.LOCKED, sort_keys=True),
+                        (hostj or {}).get("name", ""),
+                    )
+                    extra = {
+                        "travel": qc.get("travel", -1.0),
+                        "win_min": qc.get("win_min", -1.0),
+                        "seed": qc.get("seed", HB.LOCKED["seed"]),
+                        "via": "colab",
+                    }
+                    if qc.get("best_effort"):
+                        extra["best_effort"] = True
+                    HB.cache_write(j["cmeta"], ckey, **extra)
+                    log(
+                        f"  [colab] cached {j['safe_id']}: "
+                        f"{j['mp4'].stat().st_size / 1e6:.2f} MB "
+                        f"(seed={extra['seed']}, travel={extra['travel']:.3f})"
+                    )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if cc["fallback_local"]:
+            log(
+                f"  [colab] WARNING: offload interrupted ({type(exc).__name__}: {exc}) "
+                "— falling back to local GPU for any remaining clips"
+            )
+            return False
+        raise
+    finally:
+        if allocated:
+            _stop_session(cc, session_name, log=log)
+
+
+# ---------------------------------------------------------------------------
+# Operator CLI: isolated OAuth setup, status, smoke test, emergency stop
+# ---------------------------------------------------------------------------
+
+def _load_colab_oauth_client_config(cc: dict) -> dict:
+    """Read google-colab-cli's bundled Cloud SDK OAuth client config."""
+    custom = Path("~/.colab-cli-oauth-config.json").expanduser()
+    if custom.is_file():
+        return json.loads(custom.read_text())
+    site_root = cc["cli_python"].resolve().parent.parent / "lib"
+    for p in site_root.glob("python*/site-packages/colab_cli/oauth_config.json"):
+        return json.loads(p.read_text())
+    raise FileNotFoundError(
+        f"colab_cli/oauth_config.json not found under {site_root}; "
+        "verify google-colab-cli is installed"
+    )
+
+
+def _cmd_auth(cc: dict, *, print_url: bool = False, code: str | None = None) -> int:
+    """Mint an isolated authorized_user ADC JSON for the primary Colab account."""
+    try:
+        from google_auth_oauthlib.flow import InstalledAppFlow
+    except ImportError:
+        # Re-exec transparently under colab-cli's venv where google-auth-oauthlib lives.
+        if cc["cli_python"].is_file() and Path(sys.executable).resolve() != cc[
+            "cli_python"
+        ].resolve():
+            cmd = [str(cc["cli_python"]), str(Path(__file__).resolve()), "auth"]
+            if print_url:
+                cmd.append("--print-url")
+            if code:
+                cmd += ["--code", code]
+            return subprocess.call(cmd)
+        raise SystemExit(
+            "google_auth_oauthlib missing and colab-cli venv python not found"
+        )
+
+    client_config = _load_colab_oauth_client_config(cc)
+    pkce_file = cc["adc_file"].parent / ".pkce_pending.json"
+
+    flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
+    flow.redirect_uri = REMOTE_REDIRECT_URI
+
+    if print_url and not code:
+        auth_url, state = flow.authorization_url(
+            prompt="consent", access_type="offline", token_usage="remote"
+        )
+        _write_private_json(
+            pkce_file,
+            {
+                "code_verifier": getattr(flow, "code_verifier", None),
+                "state": state,
+                "created_at": time.time(),
+            },
+        )
+        print("\nHave the primary Colab subscriber open this URL in their browser:\n")
+        print(f"  {auth_url}\n")
+        print("After approving, run:")
+        print("  .venv/bin/python -m briefing.colab_worker auth --code '<AUTH_CODE>'\n")
+        return 0
+
+    if code:
+        if pkce_file.is_file():
+            pending = json.loads(pkce_file.read_text())
+            if pending.get("code_verifier"):
+                flow.code_verifier = pending["code_verifier"]
+        auth_code = code.strip()
+    else:
+        auth_url, _ = flow.authorization_url(
+            prompt="consent", access_type="offline", token_usage="remote"
+        )
+        print("\nHave the primary Colab subscriber open this URL in any browser:\n")
+        print(f"  {auth_url}\n")
+        print("Google will display a one-time authorization code after approval.")
+        auth_code = input("Enter the authorization code: ").strip()
+
+    if not auth_code:
+        print("ERROR: empty authorization code", file=sys.stderr)
+        return 1
+
+    flow.oauth2session.scope = None
+    token = flow.fetch_token(code=auth_code)
+    flow.oauth2session.scope = token.get("scope")
+    creds = flow.credentials
+    if not creds.refresh_token:
+        print(
+            "ERROR: Google did not return a refresh_token (re-run with prompt=consent).",
+            file=sys.stderr,
+        )
+        return 1
+
+    installed = client_config.get("installed") or client_config.get("web") or {}
+    adc_payload = {
+        "type": "authorized_user",
+        "client_id": creds.client_id or installed.get("client_id"),
+        "client_secret": creds.client_secret or installed.get("client_secret"),
+        "refresh_token": creds.refresh_token,
+    }
+    _write_private_json(cc["adc_file"], adc_payload)
+    pkce_file.unlink(missing_ok=True)
+    print(f"\nSaved isolated Colab credentials -> {cc['adc_file']} (mode 0600)")
+    return _cmd_status(cc)
+
+
+def _cmd_status(cc: dict) -> int:
+    if not cc["adc_file"].is_file():
+        print(
+            f"No Colab credentials at {cc['adc_file']}.\n"
+            "Run `.venv/bin/python -m briefing.colab_worker auth` first.",
+            file=sys.stderr,
+        )
+        return 1
+    for sub in (["whoami"], ["usage"], ["sessions"]):
+        print(f"--- colab {' '.join(sub)} ---")
+        proc = _run_colab(cc, sub, timeout=60, check=False)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        print(out.strip() or "(empty)")
+        if proc.returncode != 0 and sub == ["whoami"]:
+            return proc.returncode
+    return 0
+
+
+def _cmd_smoke(cc: dict, gpu_override: str | None = None) -> int:
+    if gpu_override:
+        cc = {**cc, "gpu": gpu_override.upper(), "fallback_gpus": []}
+    s_name = f"alpaca-smoke-{os.getpid()}"
+    allocated = False
+    try:
+        gpu = _allocate_session(cc, s_name)
+        allocated = True
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write(
+                "import shutil, subprocess\n"
+                "r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,driver_version', "
+                "'--format=csv,noheader'], capture_output=True, text=True)\n"
+                "free_gb = shutil.disk_usage('/content').free / (1024**3)\n"
+                "print('SMOKE_OK:', r.stdout.strip(), f'disk_free={free_gb:.1f}GiB')\n"
+            )
+            script = Path(tf.name)
+        try:
+            _run_colab(
+                cc,
+                ["exec", "-s", s_name, "--timeout", "120", "-f", str(script)],
+                timeout=180,
+                stream=True,
+            )
+        finally:
+            script.unlink(missing_ok=True)
+        print(f"Smoke test succeeded on {gpu}.")
+        return 0
+    finally:
+        if allocated:
+            _stop_session(cc, s_name)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Manage isolated Google Colab GPU offload for daily briefings"
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_auth = sub.add_parser("auth", help="Authorize primary Colab subscriber account")
+    p_auth.add_argument(
+        "--print-url",
+        action="store_true",
+        help="Print consent URL and persist PKCE state for --code",
+    )
+    p_auth.add_argument("--code", help="Exchange one-time authorization code")
+
+    sub.add_parser("status", help="Show Colab identity, compute-unit balance, and sessions")
+    sub.add_parser("stop-all", help="Stop all active Colab sessions under this config")
+
+    p_smoke = sub.add_parser("smoke", help="Allocate a GPU VM, run nvidia-smi, and stop")
+    p_smoke.add_argument("--gpu", help="Override GPU tier (e.g. A100, L4, T4)")
+
+    args = ap.parse_args(argv)
+    cc = ccfg(load_config())
+
+    if args.cmd == "auth":
+        return _cmd_auth(cc, print_url=args.print_url, code=args.code)
+    if args.cmd == "status":
+        return _cmd_status(cc)
+    if args.cmd == "stop-all":
+        proc = _run_colab(cc, ["stop", "--all"], timeout=120, check=False)
+        print(((proc.stdout or "") + (proc.stderr or "")).strip())
+        return proc.returncode
+    if args.cmd == "smoke":
+        return _cmd_smoke(cc, gpu_override=args.gpu)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

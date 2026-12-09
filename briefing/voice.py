@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_JSON = ROOT / "briefing" / "config.json"
-VENV_PY = Path("/mnt/sandisk/qwen_tts/venv/bin/python")
+VENV_PY = Path(os.environ.get("QWEN_TTS_PYTHON", "/mnt/sandisk/qwen_tts/venv/bin/python"))
 
 
 def configured_host_json() -> Path:

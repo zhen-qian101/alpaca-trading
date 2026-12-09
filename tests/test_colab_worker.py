@@ -1,0 +1,327 @@
+"""Offline unit tests for briefing/colab_worker.py.
+
+No network, no browser, and no real Colab VMs are touched: every `colab` CLI
+invocation is stubbed so tests lock down isolated credential paths, cache-hit
+short-circuiting, GPU tier fallback, incremental per-clip persistence,
+guaranteed VM teardown on mid-batch failures, and PKCE OAuth exchange.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+from briefing import colab_worker as CW
+from briefing import host_briefing as HB
+
+
+def _make_setup(tmp_path: Path, monkeypatch):
+    cli = tmp_path / "bin" / "colab"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o755)
+
+    adc = tmp_path / "colab_cfg" / "adc.json"
+    state = tmp_path / "colab_cfg" / "sessions.json"
+
+    clone_rel = "briefing/assets/_test_colab_ref.wav"
+    clone_abs = CW.ROOT / clone_rel
+    clone_abs.parent.mkdir(parents=True, exist_ok=True)
+    clone_abs.write_bytes(b"RIFF____WAVEfmt ")
+
+    kf = tmp_path / "day_kf.png"
+    kf.write_bytes(b"\x89PNG\r\n\x1a\nkeyframe")
+
+    cfg = {
+        "colab": {
+            "enabled": True,
+            "cli": str(cli),
+            "adc_file": str(adc),
+            "state_file": str(state),
+            "gpu": "A100",
+            "fallback_gpus": ["L4"],
+            "high_mem": True,
+            "fallback_local": True,
+        }
+    }
+    hostj = {
+        "name": "Test Host",
+        "voice": {
+            "engine": "qwen3-tts",
+            "clone_model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            "clone_ref": clone_rel,
+            "clone_ref_text": "hello world",
+        },
+    }
+    monkeypatch.setattr(
+        HB, "compose", lambda beat, _cfg, host=None: f"Presenter speaks: {beat['line']}"
+    )
+    return cli, adc, state, kf, cfg, hostj, clone_abs
+
+
+def test_ccfg_honors_env_overrides(monkeypatch):
+    monkeypatch.setenv("BRIEFING_COLAB", "0")
+    monkeypatch.setenv("BRIEFING_COLAB_GPU", "h100")
+    cc = CW.ccfg({"colab": {"enabled": True, "gpu": "A100"}})
+    assert cc["enabled"] is False
+    assert cc["gpu"] == "H100"
+
+
+def test_prewarm_skips_vm_when_all_clips_cached(tmp_path, monkeypatch):
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beat = {"slide": "OVERVIEW", "line": "Markets edged higher.", "mood": "calm"}
+        host_tag = "host2.json:Test Host"
+
+        # Pre-seed valid TTS + prompt + LTX clip caches matching host_briefing keys.
+        wav = work_tmp / "audio_OVERVIEW.wav"
+        srt = work_tmp / "audio_OVERVIEW.srt"
+        wav.write_bytes(b"wav-bytes")
+        srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nMarkets edged higher.\n")
+        tkey = HB._sha("en", beat["line"], HB.tts_version("en"), host_tag)
+        HB.cache_write(wav.with_suffix(".meta.json"), tkey)
+
+        outdir = work_tmp / "host_OVERVIEW"
+        prompt = HB.prepare_clip_prompt(beat, outdir, cfg, lang="en", host=hostj)
+        mp4 = outdir / "ltx_ia2v.mp4"
+        mp4.write_bytes(b"mp4-bytes")
+        ckey = HB._sha(
+            wav, prompt, kf, json.dumps(HB.LOCKED, sort_keys=True), hostj["name"]
+        )
+        HB.cache_write(outdir / "ltx_ia2v.meta.json", ckey)
+
+        calls = []
+        monkeypatch.setattr(CW, "_run_colab", lambda *a, **kw: calls.append(a))
+
+        ok = CW.prewarm_host_clips(
+            scenes=[{"symbol": "OVERVIEW"}],
+            decks={"en": {"OVERVIEW": beat}},
+            langs=["en"],
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag=host_tag,
+            safe_fn=lambda s: s,
+            resume=True,
+        )
+        assert ok is True
+        assert calls == []  # zero Colab calls, even without adc.json present
+        assert not adc.exists()
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+
+def test_prewarm_falls_back_cleanly_when_adc_missing(tmp_path, monkeypatch):
+    _, _, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beat = {"slide": "OVERVIEW", "line": "Markets edged higher.", "mood": "calm"}
+        logs: list[str] = []
+
+        ok = CW.prewarm_host_clips(
+            scenes=[{"symbol": "OVERVIEW"}],
+            decks={"en": {"OVERVIEW": beat}},
+            langs=["en"],
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag="host2.json:Test Host",
+            safe_fn=lambda s: s,
+            resume=True,
+            log=logs.append,
+        )
+        assert ok is False
+        assert any("no credentials" in ln for ln in logs)
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+
+def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
+    tmp_path, monkeypatch
+):
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        CW._write_private_json(
+            adc,
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            },
+        )
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beats = {
+            "OVERVIEW": {"slide": "OVERVIEW", "line": "Slide one.", "mood": "calm"},
+            "MSFT": {"slide": "MSFT", "line": "Slide two.", "mood": "steady"},
+        }
+        host_tag = "host2.json:Test Host"
+        recorded: list[list[str]] = []
+
+        def fake_run_colab(cc, args, *, timeout=300, stream=False, check=True):
+            recorded.append(list(args))
+            sub = args[0]
+            if sub == "new":
+                gpu = args[args.index("--gpu") + 1]
+                if gpu == "A100":
+                    return subprocess.CompletedProcess(
+                        args, 1, stdout="", stderr="400 quota exceeded for A100"
+                    )
+                assert "--high-mem" not in args  # L4 must omit --high-mem
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "upload":
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "download":
+                remote, local = args[3], Path(args[4])
+                if remote.endswith(".wav"):
+                    local.write_bytes(b"fake-wav-" + remote.encode())
+                elif remote.endswith(".srt"):
+                    local.write_text("1\n00:00:00,000 --> 00:00:01,000\nLine.\n")
+                elif remote.endswith("qc.json"):
+                    local.write_text(
+                        json.dumps({"ok": True, "travel": 0.061, "win_min": 0.039, "seed": 4242})
+                    )
+                elif remote.endswith("ltx_ia2v.mp4"):
+                    local.write_bytes(b"fake-mp4-bytes-overview")
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "exec":
+                script_name = Path(args[-1]).name
+                if "MSFT" in script_name:
+                    raise RuntimeError("VM preempted during MSFT")
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "stop":
+                return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
+            raise AssertionError(f"unexpected subcommand {args}")
+
+        monkeypatch.setattr(CW, "_run_colab", fake_run_colab)
+
+        ok = CW.prewarm_host_clips(
+            scenes=[{"symbol": "OVERVIEW"}, {"symbol": "MSFT"}],
+            decks={"en": beats},
+            langs=["en"],
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag=host_tag,
+            safe_fn=lambda s: s,
+            resume=True,
+        )
+        # Degrades cleanly to local fallback for MSFT after preemption
+        assert ok is False
+
+        # 1. Tried A100 (with --high-mem), fell back to L4 (without --high-mem)
+        new_calls = [c for c in recorded if c[0] == "new"]
+        assert len(new_calls) == 2
+        assert "--high-mem" in new_calls[0] and "A100" in new_calls[0]
+        assert "--high-mem" not in new_calls[1] and "L4" in new_calls[1]
+
+        # 2. Guaranteed teardown: `stop -s <session>` ran in finally!
+        stop_calls = [c for c in recorded if c[0] == "stop"]
+        assert len(stop_calls) == 1
+        assert CW._ACTIVE_SESSIONS == []
+
+        # 3. Incremental persistence: OVERVIEW clip + BOTH WAVs are already cached
+        #    with exact host_briefing SHA-1 keys so local fallback only renders MSFT!
+        for sym in ("OVERVIEW", "MSFT"):
+            wav = work_tmp / f"audio_{sym}.wav"
+            tkey = HB._sha("en", beats[sym]["line"], HB.tts_version("en"), host_tag)
+            assert wav.is_file()
+            assert HB.cache_ok(wav.with_suffix(".meta.json"), tkey)
+
+        ov_mp4 = work_tmp / "host_OVERVIEW" / "ltx_ia2v.mp4"
+        ov_prompt = (work_tmp / "host_OVERVIEW" / "prompt.txt").read_text()
+        ov_ckey = HB._sha(
+            work_tmp / "audio_OVERVIEW.wav",
+            ov_prompt,
+            kf,
+            json.dumps(HB.LOCKED, sort_keys=True),
+            hostj["name"],
+        )
+        assert ov_mp4.is_file()
+        assert HB.cache_ok(work_tmp / "host_OVERVIEW" / "ltx_ia2v.meta.json", ov_ckey)
+        assert not (work_tmp / "host_MSFT" / "ltx_ia2v.mp4").exists()
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+
+def test_two_step_pkce_auth_writes_mode_0600_adc(tmp_path, monkeypatch):
+    adc = tmp_path / "priv" / "adc.json"
+    cc = CW.ccfg({"colab": {"adc_file": str(adc), "state_file": str(tmp_path / "s.json")}})
+
+    seen_verifiers: list[str | None] = []
+
+    class FakeFlow:
+        def __init__(self):
+            self.redirect_uri = None
+            self.code_verifier = "pkce-verifier-xyz"
+            self.oauth2session = SimpleNamespace(scope=None)
+            self.credentials = SimpleNamespace(
+                client_id="cid.apps.googleusercontent.com",
+                client_secret="csecret",
+                refresh_token="rtoken-123",
+            )
+
+        def authorization_url(self, **_kw):
+            return "https://accounts.google.com/o/oauth2/auth?fake=1", "state-1"
+
+        def fetch_token(self, *, code):
+            assert code == "4/auth-code"
+            seen_verifiers.append(self.code_verifier)
+            return {"scope": CW.PUBLIC_SCOPES}
+
+    import types
+    fake_mod = types.ModuleType("google_auth_oauthlib.flow")
+    fake_mod.InstalledAppFlow = SimpleNamespace(
+        from_client_config=lambda _cfg, _scopes: FakeFlow()
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules, "google_auth_oauthlib", types.ModuleType("google_auth_oauthlib")
+    )
+    monkeypatch.setitem(__import__("sys").modules, "google_auth_oauthlib.flow", fake_mod)
+    monkeypatch.setattr(
+        CW,
+        "_load_colab_oauth_client_config",
+        lambda _cc: {"installed": {"client_id": "cid", "client_secret": "csecret"}},
+    )
+    monkeypatch.setattr(CW, "_cmd_status", lambda _cc: 0)
+
+    assert CW._cmd_auth(cc, print_url=True) == 0
+    pkce_file = adc.parent / ".pkce_pending.json"
+    assert pkce_file.is_file()
+    assert (pkce_file.stat().st_mode & 0o777) == 0o600
+
+    # Simulate second process with a fresh flow whose default verifier differs
+    class SecondFlow(FakeFlow):
+        def __init__(self):
+            super().__init__()
+            self.code_verifier = "different-default-verifier"
+
+    fake_mod.InstalledAppFlow = SimpleNamespace(
+        from_client_config=lambda _cfg, _scopes: SecondFlow()
+    )
+    assert CW._cmd_auth(cc, code="4/auth-code") == 0
+    assert seen_verifiers == ["pkce-verifier-xyz"]
+    assert not pkce_file.exists()
+    assert adc.is_file()
+    assert (adc.stat().st_mode & 0o777) == 0o600
+    saved = json.loads(adc.read_text())
+    assert saved == {
+        "type": "authorized_user",
+        "client_id": "cid.apps.googleusercontent.com",
+        "client_secret": "csecret",
+        "refresh_token": "rtoken-123",
+    }

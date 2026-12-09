@@ -13,12 +13,13 @@ drives briefing/ltx_ia2v_probe.py.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VENV_PY = "/mnt/sandisk/qwen_tts/venv/bin/python"
+VENV_PY = os.environ.get("QWEN_TTS_PYTHON", "/mnt/sandisk/qwen_tts/venv/bin/python")
 
 
 def tts(lines: list[str], outdir: Path, lang: str = "en",

@@ -248,6 +248,21 @@
   ],
   "vsr_quality": "ULTRA"
  },
+ "colab": {
+  "_comment": "Offloads host-mode Qwen3-TTS + LTX-2.3 22B clip generation to an ephemeral Google Colab GPU VM via the official google-colab-cli (~/.local/bin/colab) using isolated Application Default Credentials (~/.config/alpaca/colab/adc.json, mode 0600; mint once with `.venv/bin/python -m briefing.colab_worker auth`). Leaves broker keys, desk_probe (:8787), Ollama cloud keys, fast local nvvfx VSR upscaling, HyperFrames assembly, and YouTube tokens strictly on the home box. Automatically falls back to the local GPU if credentials are absent, capacity is unavailable, or a session drops mid-run (any clips already downloaded hit the local cache). Override per-run with BRIEFING_COLAB=1|0 or BRIEFING_COLAB_GPU=A100|H100|L4.",
+  "enabled": true,
+  "cli": "~/.local/bin/colab",
+  "cli_python": "~/.local/share/colab-cli/bin/python",
+  "adc_file": "~/.config/alpaca/colab/adc.json",
+  "state_file": "~/.config/alpaca/colab/sessions.json",
+  "gpu": "A100",
+  "fallback_gpus": [
+   "L4"
+  ],
+  "high_mem": true,
+  "fallback_local": true,
+  "exec_timeout_s": 5400
+ },
  "audio_loudness": {
   "_comment": "EBU R128 normalisation applied ONCE at final assembly (never per clip, so re-concatenating cannot compound it). Measured before this: the shipped recap sat at -19.1 LUFS with -2.6 dBFS true peak. -16 is podcast norm and leaves headroom; -14 is streaming norm but needs real limiting against that peak. Set enabled=false to ship the raw levels.",
   "enabled": true,

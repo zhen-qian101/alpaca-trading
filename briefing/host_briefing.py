@@ -908,24 +908,14 @@ def _mouth_alive(mp4: Path, wav: Path) -> tuple[bool, float, float, str]:
         return True, -1.0, -1.0, ""
 
 
-def render_host_clip(beat: dict, wav: Path | None, outdir: Path, cfg: dict,
-                     keyframe: Path | None = None, lang: str = "en",
-                     host: dict | None = None) -> Path:
-    """One host clip on the locked config, QC-gated: a failing mouth re-renders at
-    the next seed, up to QC_SEEDS attempts. The failure is stochastic per render
-    (v4 reproduced it at three seeds ONLY for one audio+prompt pairing; sibling
-    clips in the same deck are fine), so one reseed is usually enough and two
-    failures deserve a human. If every seed fails, the least-frozen take ships —
-    ranked on the worst window, see the loop.
+def prepare_clip_prompt(beat: dict, outdir: Path, cfg: dict,
+                        lang: str = "en", host: dict | None = None) -> str:
+    """Compose (or load from disk cache) and sanitise the LTX prompt for `beat`.
 
-    audio_mode "pinned": `wav` (Qwen3-TTS) is pinned into the AV latent."""
-    keyframe = keyframe or day_keyframe(None, host or {})
-    # The composed prompt is CACHED per beat. compose() is a cloud LLM call at
-    # temperature — its wording differs every invocation, and since the prompt
-    # is (rightly) part of the clip cache key, re-composing on every run meant
-    # the clip cache could never hit: attempts two AND three re-rendered all 14
-    # clips for no reason. With the prompt pinned to the beat, a cached deck →
-    # same prompt → clip cache works as designed.
+    Shared between local `render_host_clip` and `colab_worker.prewarm_host_clips`
+    so prompt composition (which talks to Ollama cloud) always runs locally and
+    produces the exact same cached `prompt.txt` and clip cache key `ckey`.
+    """
     outdir.mkdir(parents=True, exist_ok=True)
     pfile, pmeta = outdir / "prompt.txt", outdir / "prompt.meta.json"
     pkey = _sha(json.dumps(beat, sort_keys=True, ensure_ascii=False),
@@ -961,6 +951,22 @@ def render_host_clip(beat: dict, wav: Path | None, outdir: Path, cfg: dict,
     bad = sorted({c for c in prompt if ord(c) > 127})
     if bad:
         raise SystemExit(f"  [host-clip] non-ASCII in prompt: {bad!r}")
+    return prompt
+
+
+def render_host_clip(beat: dict, wav: Path | None, outdir: Path, cfg: dict,
+                     keyframe: Path | None = None, lang: str = "en",
+                     host: dict | None = None) -> Path:
+    """One host clip on the locked config, QC-gated: a failing mouth re-renders at
+    the next seed, up to QC_SEEDS attempts. The failure is stochastic per render
+    (v4 reproduced it at three seeds ONLY for one audio+prompt pairing; sibling
+    clips in the same deck are fine), so one reseed is usually enough and two
+    failures deserve a human. If every seed fails, the least-frozen take ships —
+    ranked on the worst window, see the loop.
+
+    audio_mode "pinned": `wav` (Qwen3-TTS) is pinned into the AV latent."""
+    keyframe = keyframe or day_keyframe(None, host or {})
+    prompt = prepare_clip_prompt(beat, outdir, cfg, lang=lang, host=host)
 
     import soundfile as sf
     x, sr = sf.read(wav)
