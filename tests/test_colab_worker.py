@@ -394,8 +394,12 @@ def test_run_colab_stream_waits_for_final_artifact_hook(tmp_path):
 def test_remote_batch_script_compiles_cleanly():
     src = CW._build_remote_batch_script()
     compile(src, "remote_batch.py", "exec")
+    compile(CW._ESRGAN_RUNNER_SRC, "run_esrgan.py", "exec")
+    compile(CW._ASSEMBLE_RUNNER_SRC, "run_assemble.py", "exec")
     assert "COLAB_ARTIFACT_TTS:" in src
     assert "COLAB_ARTIFACT_CLIP:" in src
+    assert "COLAB_ARTIFACT_ASSEMBLED" in CW._ASSEMBLE_RUNNER_SRC
+    assert "COLAB_READY_FOR_YOUTUBE" in CW._ASSEMBLE_RUNNER_SRC
     assert "ram_gb < 45.0" in src
 
 
@@ -539,6 +543,250 @@ def test_retired_local_gpu_streams_esrgan_upscale_and_resumes_on_second_vm(
         clone_abs.unlink(missing_ok=True)
 
 
+def test_assemble_and_publish_on_colab_mints_ephemeral_token_only(
+    tmp_path, monkeypatch
+):
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        cfg["colab"]["local_gpu"] = False
+        cfg["colab"]["assemble"] = True
+        cfg["colab"]["youtube_upload"] = True
+        cfg["host_pip"] = {"canvas": [2560, 1408], "upscaler": "esrgan"}
+        CW._write_private_json(
+            adc,
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            },
+        )
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        cover = tmp_path / "cover.png"
+        cover.write_bytes(b"\x89PNG\r\n\x1a\ncover")
+        final_mp4 = tmp_path / "post-market-recap_2026-12-09.mp4"
+        yt_sidecar = tmp_path / ".yt_posted.json"
+        beat = {"slide": "OVERVIEW", "line": "Markets edged higher.", "mood": "calm"}
+
+        uploaded_tokens: list[dict] = []
+
+        def fake_run_colab(
+            cc, args, *, timeout=300, stream=False, check=True, on_line=None
+        ):
+            sub = args[0]
+            if sub == "new":
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "upload":
+                local_src, remote_dst = Path(args[3]), args[4]
+                if remote_dst == "/content/yt_ephemeral_token.json":
+                    assert (local_src.stat().st_mode & 0o777) == 0o600
+                    uploaded_tokens.append(json.loads(local_src.read_text()))
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "download":
+                remote, local = args[3], Path(args[4])
+                if remote.endswith(".wav"):
+                    local.write_bytes(b"fake-wav")
+                elif remote.endswith(".srt"):
+                    local.write_text("1\n00:00:00,000 --> 00:00:02,000\nMarkets edged higher.\n")
+                elif remote.endswith("qc.json"):
+                    local.write_text(
+                        json.dumps({"ok": True, "travel": 0.062, "win_min": 0.055, "seed": 4242})
+                    )
+                elif remote.endswith("ltx_ia2v.mp4"):
+                    local.write_bytes(b"fake-raw-mp4")
+                elif remote.endswith("post-market-recap_2026-12-09.mp4"):
+                    local.write_bytes(b"fake-final-assembled-mp4")
+                elif remote.endswith("assembled_meta.json"):
+                    local.write_text(
+                        json.dumps(
+                            {
+                                "duration_s": 12.4,
+                                "clips_meta": [
+                                    {
+                                        "symbol": "OVERVIEW",
+                                        "clip_file": "clip_OVERVIEW.mp4",
+                                        "duration_s": 12.4,
+                                        "bias": None,
+                                        "mood": "calm",
+                                        "headline": "Markets edged higher",
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "exec":
+                assert on_line is not None
+                on_line("COLAB_ARTIFACT_TTS:OVERVIEW")
+                on_line("COLAB_ARTIFACT_CLIP:OVERVIEW")
+                on_line("COLAB_ARTIFACT_ASSEMBLED")
+                on_line("COLAB_READY_FOR_YOUTUBE")
+                on_line(
+                    "COLAB_YOUTUBE_UPLOADED:"
+                    + json.dumps(
+                        {
+                            "id": "dQw4w9WgXcQ",
+                            "url": "https://youtu.be/dQw4w9WgXcQ",
+                            "posted_at": "2026-12-09T20:30:00+00:00",
+                            "privacy": "public",
+                        }
+                    )
+                )
+                on_line(
+                    "COLAB_YOUTUBE_DONE:"
+                    + json.dumps(
+                        {
+                            "id": "dQw4w9WgXcQ",
+                            "url": "https://youtu.be/dQw4w9WgXcQ",
+                            "posted_at": "2026-12-09T20:30:00+00:00",
+                            "privacy": "public",
+                        }
+                    )
+                )
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "stop":
+                return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
+            raise AssertionError(f"unexpected subcommand {args}")
+
+        monkeypatch.setattr(CW, "_run_colab", fake_run_colab)
+
+        res = CW.assemble_and_publish_on_colab(
+            scenes=[{"symbol": "OVERVIEW", "bias": None, "limit": None, "note": "Up."}],
+            decks={"en": {"OVERVIEW": beat}},
+            langs=["en"],
+            desk_payload=None,
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag="host2.json:Test Host",
+            date="2026-12-09",
+            stem="post-market-recap_2026-12-09",
+            final_mp4=final_mp4,
+            cover_png=cover,
+            yt_spec={"mode": "upload", "snippet": {"title": "Test"}, "status": {"privacyStatus": "public"}},
+            mint_token_fn=lambda: {"access_token": "ya29.short-lived-1h-only"},
+            yt_sidecar=yt_sidecar,
+            safe_fn=lambda s: s,
+            resume=True,
+        )
+        assert res is not None
+        assert final_mp4.read_bytes() == b"fake-final-assembled-mp4"
+        assert res["assembled"]["duration_s"] == 12.4
+        assert res["youtube"]["en"]["id"] == "dQw4w9WgXcQ"
+        assert uploaded_tokens == [{"access_token": "ya29.short-lived-1h-only"}]
+        assert "refresh_token" not in uploaded_tokens[0]
+        assert "client_secret" not in uploaded_tokens[0]
+        assert yt_sidecar.is_file()
+        assert (yt_sidecar.stat().st_mode & 0o777) == 0o600
+        assert json.loads(yt_sidecar.read_text())["en"]["id"] == "dQw4w9WgXcQ"
+    finally:
+        clone_abs.unlink(missing_ok=True)
 
 
+def test_refuses_leaking_youtube_refresh_token_to_colab(tmp_path, monkeypatch):
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        cfg["colab"]["local_gpu"] = False
+        cfg["colab"]["fallback_local"] = False
+        CW._write_private_json(
+            adc,
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            },
+        )
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beat = {"slide": "OVERVIEW", "line": "Markets edged higher.", "mood": "calm"}
+        token_uploads: list[str] = []
+
+        def fake_run_colab(
+            cc, args, *, timeout=300, stream=False, check=True, on_line=None
+        ):
+            sub = args[0]
+            if sub == "new":
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "upload":
+                if args[4] == "/content/yt_ephemeral_token.json":
+                    token_uploads.append(args[4])
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "exec":
+                assert on_line is not None
+                on_line("COLAB_READY_FOR_YOUTUBE")
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "stop":
+                return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr(CW, "_run_colab", fake_run_colab)
+        import pytest
+
+        with pytest.raises(RuntimeError, match="refusing to upload permanent YouTube"):
+            CW.assemble_and_publish_on_colab(
+                scenes=[{"symbol": "OVERVIEW", "bias": None, "limit": None, "note": "Up."}],
+                decks={"en": {"OVERVIEW": beat}},
+                langs=["en"],
+                desk_payload=None,
+                desk_dg=None,
+                tmp=work_tmp,
+                cfg=cfg,
+                day_kf=kf,
+                hostj=hostj,
+                host_path=tmp_path / "host2.json",
+                host_tag="host2.json:Test Host",
+                date="2026-12-09",
+                stem="post-market-recap_2026-12-09",
+                final_mp4=tmp_path / "out.mp4",
+                cover_png=None,
+                yt_spec={"mode": "verify_only"},
+                mint_token_fn=lambda: {
+                    "access_token": "ya29.tok",
+                    "refresh_token": "1//MUST_NEVER_LEAVE_HOST",
+                },
+                yt_sidecar=None,
+                safe_fn=lambda s: s,
+                resume=True,
+            )
+        assert token_uploads == []
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+
+def test_run_colab_stream_dispatches_all_colab_protocol_markers(tmp_path):
+    """Real subprocess streaming test ensuring _run_colab intercepts COLAB_ARTIFACT_*,
+    COLAB_READY_FOR_YOUTUBE, and COLAB_YOUTUBE_* markers and forwards them to on_line."""
+    fake_cli = tmp_path / "fake_colab"
+    fake_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "print('  [colab-hf] assembled out.mp4', flush=True)\n"
+        "print('COLAB_ARTIFACT_ASSEMBLED', flush=True)\n"
+        "print('COLAB_READY_FOR_YOUTUBE', flush=True)\n"
+        "print('COLAB_YOUTUBE_UPLOADED:{\"id\":\"abc123\"}', flush=True)\n"
+        "print('COLAB_YOUTUBE_DONE:{\"id\":\"abc123\",\"privacy\":\"unlisted\"}', flush=True)\n"
+        "print('COLAB_YOUTUBE_VERIFIED:{\"ok\":true}', flush=True)\n"
+    )
+    fake_cli.chmod(0o755)
+    cc = {
+        "cli": fake_cli,
+        "adc_file": tmp_path / "adc.json",
+        "state_file": tmp_path / "cli-state.json",
+        "fallback_local": False,
+    }
+    seen: list[str] = []
+    res = CW._run_colab(cc, ["exec", "-s", "sess"], stream=True, on_line=seen.append)
+    assert res.returncode == 0
+    assert seen == [
+        "COLAB_ARTIFACT_ASSEMBLED",
+        "COLAB_READY_FOR_YOUTUBE",
+        'COLAB_YOUTUBE_UPLOADED:{"id":"abc123"}',
+        'COLAB_YOUTUBE_DONE:{"id":"abc123","privacy":"unlisted"}',
+        'COLAB_YOUTUBE_VERIFIED:{"ok":true}',
+    ]
 

@@ -719,6 +719,8 @@ def render_clip(scene: dict, audio: Path, srt: Path | None, imgs: dict, duration
         if renders.exists():
             shutil.rmtree(renders)
         subprocess.run(["npm", "run", "render"], cwd=WORK, check=True,
+                       stdin=subprocess.DEVNULL,
+                       env={**os.environ, "CI": "1", "NO_COLOR": "1"},
                        capture_output=True, text=True)
         mp4s = sorted(renders.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
         if not mp4s:
@@ -1516,6 +1518,10 @@ def main() -> None:
     clip_paths: list[Path] = []
     clips_meta: list[dict] = []
     used_images = used_director = False
+    colab_assembled = False
+    colab_youtube: dict | None = None
+    colab_head: dict | None = None
+    yt_sidecar = out_dir / f".yt_posted_{stem}.json"
     # What actually rendered the video — NOT the config's wish. The 2026-08-02
     # weekend recap was archived as renderer=wan when the wan run had fallen
     # back to the hyperframes slideshow; nothing downstream could tell.
@@ -1713,12 +1719,126 @@ def main() -> None:
             # the composer's performance text — just not the opening frame.
             day_kf = HB.day_keyframe(date, hostj)
             from . import colab_worker as CW
-            CW.prewarm_host_clips(
-                scenes=scenes, decks=decks, langs=langs, desk_dg=desk_dg,
-                tmp=tmp, cfg=cfg, day_kf=day_kf, hostj=hostj,
-                host_path=host_path, host_tag=host_tag,
-                safe_fn=_safe, resume=resume)
-            for sc in scenes:
+            cc_cfg = CW.ccfg(cfg)
+            if cc_cfg["enabled"] and cc_cfg["assemble"] and langs == ["en"]:
+                slot_slug = briefing_slot({"renderer": None, "label": args.label})
+                draft_clips: list[dict] = []
+                for sc in scenes:
+                    sym = sc["symbol"]
+                    d_sc = sc.get("director")
+                    b_sc = decks["en"].get(sym) or {}
+                    draft_clips.append({
+                        "symbol": sym,
+                        "bias": sc["bias"],
+                        **({"mood": b_sc["mood"]} if b_sc.get("mood") else {}),
+                        "headline": (d_sc["title"] if d_sc and d_sc.get("title")
+                                     else headline_text(sc["note"])),
+                    })
+                    if sym == "OVERVIEW" and desk_dg and decks["en"].get("DESK"):
+                        draft_clips.append({
+                            "symbol": "DESK",
+                            "bias": None,
+                            "mood": decks["en"]["DESK"].get("mood", "calm"),
+                            "headline": "Her account, live",
+                            "desk": desk_dg,
+                        })
+
+                if cfg.get("cover", {}).get("enabled", True) and draft_clips:
+                    try:
+                        recent = recent_titles(archive_root, date, slot_slug)
+                        colab_head = director.headline(
+                            dec, draft_clips, cfg,
+                            recent=[r["title"] for r in recent],
+                        )
+                        if colab_head:
+                            day_mood = next((c.get("mood") for c in draft_clips
+                                             if c.get("mood")), "")
+                            plate = day_kf
+                            pnl = desk_dg
+                            if pnl and pnl.get("day_pl_pct") is not None:
+                                pnl = {**pnl, "day_pl_pct": float(pnl["day_pl_pct"]) * 100}
+                            if pnl is None and os.environ.get("BRIEFING_PNL"):
+                                _v = os.environ["BRIEFING_PNL"].split(",")
+                                pnl = {"day_pl": float(_v[0]),
+                                       "day_pl_pct": float(_v[1]) if len(_v) > 1 else None}
+                            make_cover_host(colab_head, args.label, date, plate, cover,
+                                            cfg, pnl=pnl)
+                            print(f"  [cover] host poster ({day_mood or 'warm'}"
+                                  f"{', P&L badge' if pnl and pnl.get('day_pl') is not None else ''}) "
+                                  f"“{colab_head['title']}” -> {cover.name}")
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"  [cover] skipped ({type(exc).__name__}: {exc})")
+
+                existing_yt: dict | None = None
+                if yt_sidecar.is_file():
+                    try:
+                        existing_yt = json.loads(yt_sidecar.read_text())
+                    except (OSError, ValueError):
+                        existing_yt = None
+                if not existing_yt:
+                    arch_meta = archive_root / date / slot_slug / "meta.json"
+                    if arch_meta.is_file():
+                        try:
+                            existing_yt = json.loads(arch_meta.read_text()).get("youtube")
+                        except (OSError, ValueError):
+                            existing_yt = None
+
+                yt_spec = None
+                mint_fn = None
+                if isinstance(existing_yt, dict) and existing_yt.get("en"):
+                    colab_youtube = existing_yt
+                    print(f"  [colab-yt] {slot_slug} en already posted as "
+                          f"{existing_yt['en']['id']} — skipping duplicate upload")
+                elif cc_cfg["youtube_upload"] and os.environ.get("BRIEFING_PUBLISH") == "1":
+                    from . import publish_youtube as PY
+                    yt_draft_meta = {
+                        "date": date,
+                        "label": args.label,
+                        "title": (colab_head or {}).get("title"),
+                        "kind": ("slideshow" if slot_slug.startswith("slideshow")
+                                 else "video"),
+                        "clips": draft_clips,
+                    }
+                    yt_spec = {
+                        "mode": "upload",
+                        "snippet": PY.build_snippet(yt_draft_meta, "en", cfg),
+                        "status": PY.build_status(cfg),
+                    }
+                    mint_fn = lambda: PY.mint_ephemeral_access_token(cfg)
+
+                colab_out = CW.assemble_and_publish_on_colab(
+                    scenes=scenes, decks=decks, langs=langs,
+                    desk_payload=payload, desk_dg=desk_dg,
+                    tmp=tmp, cfg=cfg, day_kf=day_kf, hostj=hostj,
+                    host_path=host_path, host_tag=host_tag,
+                    date=date, stem=stem, final_mp4=briefing,
+                    cover_png=cover if cover.is_file() else None,
+                    yt_spec=yt_spec, mint_token_fn=mint_fn,
+                    yt_sidecar=yt_sidecar, safe_fn=_safe, resume=resume,
+                )
+                if colab_out is not None:
+                    clips_meta = list(colab_out["assembled"]["clips_meta"])
+                    if desk_dg:
+                        for cm in clips_meta:
+                            if cm.get("symbol") == "DESK":
+                                cm["desk"] = desk_dg
+                                break
+                        else:
+                            clips_meta.append({"symbol": "DESK", "desk": desk_dg,
+                                               "clip_file": "clip_DESK.mp4",
+                                               "duration_s": 0.0, "bias": None,
+                                               "headline": "Her account, live"})
+                    colab_youtube = colab_out.get("youtube") or colab_youtube
+                    used_director = any(sc.get("director") for sc in scenes)
+                    colab_assembled = True
+
+            if not colab_assembled:
+                CW.prewarm_host_clips(
+                    scenes=scenes, decks=decks, langs=langs, desk_dg=desk_dg,
+                    tmp=tmp, cfg=cfg, day_kf=day_kf, hostj=hostj,
+                    host_path=host_path, host_tag=host_tag,
+                    safe_fn=_safe, resume=resume)
+            for sc in scenes if not colab_assembled else []:
                 sym = sc["symbol"]
                 sc["host"] = {}
                 for lang in langs:
@@ -1757,7 +1877,7 @@ def main() -> None:
             # the DESK slide: the account dashboard panned per sentence, the
             # presenter's inset, both languages. Rendered BEFORE the symbol
             # slides — it shares WORK/.
-            if desk_dg:
+            if desk_dg and not colab_assembled:
                 for lang in langs:
                     b = decks[lang].get("DESK")
                     if b is None:
@@ -1827,72 +1947,74 @@ def main() -> None:
                 print(f"  [tts] {sc['symbol']} …")
                 sc["duration"] = synth_audio(spoken, sc["audio"], sc["srt"], cfg)
 
-        images = generate_images(scenes, tmp, cfg)
-        if host_on:
-            zh_clips = []
-            for sc in scenes:
-                sym = sc["symbol"]
-                for lang in langs:
-                    hv = sc["host"][lang]
-                    sc["host_keyframe"] = hv["keyframe"]
-                    sfx = "" if lang == "en" else "_zh"
-                    dest = out_dir / f"clip_{_safe(sym)}{sfx}.mp4"
-                    rkey = HB._sha(hv["audio"], hv["clip"],
-                                   json.dumps(_scene_plan(sc, cfg), sort_keys=True,
-                                              default=str))
-                    rmeta = dest.with_suffix(".meta.json")
-                    if resume and dest.exists() and HB.cache_ok(rmeta, rkey):
-                        print(f"  [render] {sym} {lang}: cached")
-                    else:
-                        print(f"  [render] {sym} {lang} ({hv['duration']:.1f}s) …")
-                        render_clip(sc, hv["audio"], hv["srt"], images.get(sym, {}),
-                                    hv["duration"], cfg, date, dest, pip=hv["clip"])
-                        HB.cache_write(rmeta, rkey)
-                    (clip_paths if lang == "en" else zh_clips).append(dest)
-                d = sc.get("director")
-                hb = sc.get("host_beat")
-                clips_meta.append({"symbol": sym, "clip_file": f"clip_{_safe(sym)}.mp4",
-                                   **({"clip_file_zh": f"clip_{_safe(sym)}_zh.mp4"}
-                                      if "zh" in langs else {}),
-                                   "duration_s": round(sc["duration"], 2),
-                                   "bias": sc["bias"],
-                                   **({"mood": hb["mood"]} if hb else {}),
-                                   "headline": (d["title"] if d and d.get("title")
-                                                else headline_text(sc["note"]))})
-                if sym == "OVERVIEW" and desk_clips.get("en"):
-                    clip_paths.append(desk_clips["en"])
-                    if desk_clips.get("zh"):
-                        zh_clips.append(desk_clips["zh"])
-                    if desk_meta:
-                        clips_meta.append(desk_meta)
-            if zh_clips:
-                print(f"  [concat] {len(zh_clips)} zh clip(s) -> {briefing_zh.name}")
-                concat_clips(zh_clips, briefing_zh, cfg)
-        else:
-            for sc in scenes:
-                sym = sc["symbol"]
-                dest = out_dir / f"clip_{_safe(sym)}.mp4"
-                print(f"  [render] {sym} ({sc['duration']:.1f}s) …")
-                render_clip(sc, sc["audio"], sc.get("srt"), images.get(sym, {}),
-                            sc["duration"], cfg, date, dest, pip=sc.get("host_clip"))
-                clip_paths.append(dest)
-                d = sc.get("director")
-                hb = sc.get("host_beat")
-                clips_meta.append({"symbol": sym, "clip_file": dest.name,
-                                   "duration_s": round(sc["duration"], 2), "bias": sc["bias"],
-                                   **({"mood": hb["mood"]} if hb else {}),
-                                   "headline": (d["title"] if d and d.get("title")
-                                                else headline_text(sc["note"]))})
-        print(f"  [concat] {len(clip_paths)} clip(s) -> {briefing.name}")
-        concat_clips(clip_paths, briefing, cfg)
-        used_images = any(v.get("bg") for v in images.values())
-        used_director = any(sc.get("director") for sc in scenes)
+        if not colab_assembled:
+            images = generate_images(scenes, tmp, cfg)
+            if host_on:
+                zh_clips = []
+                for sc in scenes:
+                    sym = sc["symbol"]
+                    for lang in langs:
+                        hv = sc["host"][lang]
+                        sc["host_keyframe"] = hv["keyframe"]
+                        sfx = "" if lang == "en" else "_zh"
+                        dest = out_dir / f"clip_{_safe(sym)}{sfx}.mp4"
+                        rkey = HB._sha(hv["audio"], hv["clip"],
+                                       json.dumps(_scene_plan(sc, cfg), sort_keys=True,
+                                                  default=str))
+                        rmeta = dest.with_suffix(".meta.json")
+                        if resume and dest.exists() and HB.cache_ok(rmeta, rkey):
+                            print(f"  [render] {sym} {lang}: cached")
+                        else:
+                            print(f"  [render] {sym} {lang} ({hv['duration']:.1f}s) …")
+                            render_clip(sc, hv["audio"], hv["srt"], images.get(sym, {}),
+                                        hv["duration"], cfg, date, dest, pip=hv["clip"])
+                            HB.cache_write(rmeta, rkey)
+                        (clip_paths if lang == "en" else zh_clips).append(dest)
+                    d = sc.get("director")
+                    hb = sc.get("host_beat")
+                    clips_meta.append({"symbol": sym, "clip_file": f"clip_{_safe(sym)}.mp4",
+                                       **({"clip_file_zh": f"clip_{_safe(sym)}_zh.mp4"}
+                                          if "zh" in langs else {}),
+                                       "duration_s": round(sc["duration"], 2),
+                                       "bias": sc["bias"],
+                                       **({"mood": hb["mood"]} if hb else {}),
+                                       "headline": (d["title"] if d and d.get("title")
+                                                    else headline_text(sc["note"]))})
+                    if sym == "OVERVIEW" and desk_clips.get("en"):
+                        clip_paths.append(desk_clips["en"])
+                        if desk_clips.get("zh"):
+                            zh_clips.append(desk_clips["zh"])
+                        if desk_meta:
+                            clips_meta.append(desk_meta)
+                if zh_clips:
+                    print(f"  [concat] {len(zh_clips)} zh clip(s) -> {briefing_zh.name}")
+                    concat_clips(zh_clips, briefing_zh, cfg)
+            else:
+                for sc in scenes:
+                    sym = sc["symbol"]
+                    dest = out_dir / f"clip_{_safe(sym)}.mp4"
+                    print(f"  [render] {sym} ({sc['duration']:.1f}s) …")
+                    render_clip(sc, sc["audio"], sc.get("srt"), images.get(sym, {}),
+                                sc["duration"], cfg, date, dest, pip=sc.get("host_clip"))
+                    clip_paths.append(dest)
+                    d = sc.get("director")
+                    hb = sc.get("host_beat")
+                    clips_meta.append({"symbol": sym, "clip_file": dest.name,
+                                       "duration_s": round(sc["duration"], 2), "bias": sc["bias"],
+                                       **({"mood": hb["mood"]} if hb else {}),
+                                       "headline": (d["title"] if d and d.get("title")
+                                                    else headline_text(sc["note"]))})
+            print(f"  [concat] {len(clip_paths)} clip(s) -> {briefing.name}")
+            concat_clips(clip_paths, briefing, cfg)
+            used_images = any(v.get("bg") for v in images.values())
+            used_director = any(sc.get("director") for sc in scenes)
 
     # --- headline + cover sheet: gemma distills the session's top fact into a
     # title + bold keywords + an art idea; klein draws the crayon art; the words
     # go on as crisp typography. Purely cosmetic — any failure skips it.
-    head = head_zh = None
-    if cfg.get("cover", {}).get("enabled", True) and clips_meta:
+    head = colab_head
+    head_zh = None
+    if not colab_assembled and cfg.get("cover", {}).get("enabled", True) and clips_meta:
         try:
             from . import comfy
             comfy.free_memory(cfg)          # Wan/klein must vacate VRAM before gemma
@@ -2016,6 +2138,8 @@ def main() -> None:
         meta["cover_file"] = cover.name
     if cover_zh.exists():
         meta["cover_file_zh"] = cover_zh.name
+    if colab_youtube:
+        meta["youtube"] = colab_youtube
     # manifest.json = latest only (kept for compatibility); history.json = full list.
     (out_dir / "manifest.json").write_text(json.dumps(
         {**meta, "briefing": f"/media/{briefing.name}",
@@ -2028,6 +2152,8 @@ def main() -> None:
 
     print(f"  [archive] -> {archive_root / date}")
     archive_and_index(date, briefing, clip_paths, meta, out_dir, archive_root)
+    if colab_youtube:
+        yt_sidecar.unlink(missing_ok=True)
     print(f"✅ wrote {briefing} ({meta['duration_s']:.0f}s), archived to {archive_root / date}")
 
 
