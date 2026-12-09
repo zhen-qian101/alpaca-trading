@@ -325,3 +325,25 @@ def test_two_step_pkce_auth_writes_mode_0600_adc(tmp_path, monkeypatch):
         "client_secret": "csecret",
         "refresh_token": "rtoken-123",
     }
+
+
+def test_load_oauth_client_config_handles_symlinked_venv_python(tmp_path, monkeypatch):
+    # Ensure a custom ~/.colab-cli-oauth-config.json doesn't mask the venv lookup
+    monkeypatch.setenv("HOME", str(tmp_path))
+    base_py = tmp_path / "base" / "bin" / "python3"
+    base_py.parent.mkdir(parents=True)
+    base_py.write_text("")
+
+    venv_py = tmp_path / "venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.symlink_to(base_py)
+
+    oauth_json = (
+        tmp_path / "venv" / "lib" / "python3.13" / "site-packages" / "colab_cli" / "oauth_config.json"
+    )
+    oauth_json.parent.mkdir(parents=True)
+    oauth_json.write_text(json.dumps({"installed": {"client_id": "symlink-ok"}}))
+
+    cfg = CW._load_colab_oauth_client_config({"cli_python": venv_py})
+    assert cfg["installed"]["client_id"] == "symlink-ok"
+

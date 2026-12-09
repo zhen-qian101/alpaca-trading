@@ -911,7 +911,18 @@ def _load_colab_oauth_client_config(cc: dict) -> dict:
     custom = Path("~/.colab-cli-oauth-config.json").expanduser()
     if custom.is_file():
         return json.loads(custom.read_text())
-    site_root = cc["cli_python"].resolve().parent.parent / "lib"
+    try:
+        from importlib import resources
+
+        cfg_res = resources.files("colab_cli").joinpath("oauth_config.json")
+        if cfg_res.is_file():
+            return json.loads(cfg_res.read_text())
+    except Exception:  # noqa: BLE001
+        pass
+    # Do NOT .resolve() cli_python before walking up: venv/bin/python is a
+    # symlink to the base interpreter (/home/.../anaconda3/bin/python3).
+    venv_root = cc["cli_python"].expanduser().parent.parent
+    site_root = venv_root / "lib"
     for p in site_root.glob("python*/site-packages/colab_cli/oauth_config.json"):
         return json.loads(p.read_text())
     raise FileNotFoundError(
@@ -922,13 +933,13 @@ def _load_colab_oauth_client_config(cc: dict) -> dict:
 
 def _cmd_auth(cc: dict, *, print_url: bool = False, code: str | None = None) -> int:
     """Mint an isolated authorized_user ADC JSON for the primary Colab account."""
+    venv_root = cc["cli_python"].expanduser().parent.parent
     try:
         from google_auth_oauthlib.flow import InstalledAppFlow
     except ImportError:
         # Re-exec transparently under colab-cli's venv where google-auth-oauthlib lives.
-        if cc["cli_python"].is_file() and Path(sys.executable).resolve() != cc[
-            "cli_python"
-        ].resolve():
+        # Compare sys.prefix (not sys.executable.resolve(), which follows the venv symlink).
+        if cc["cli_python"].is_file() and Path(sys.prefix).resolve() != venv_root.resolve():
             cmd = [str(cc["cli_python"]), str(Path(__file__).resolve()), "auth"]
             if print_url:
                 cmd.append("--print-url")
