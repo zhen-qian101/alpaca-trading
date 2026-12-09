@@ -49,8 +49,8 @@
   }
  },
  "zh": {
-  "_comment": "Mandarin variant of every briefing: the FINISHED English narration is translated in one batched Gemma call (director.translate_lines - translation, NOT a separate Chinese screenplay, so the zh track stays 1:1 with the video), then edge-tts re-voices it and the same visuals are re-composed with zh audio+subtitles into briefing_<date>_zh.mp4 (slides/scenes stay English; wan raws are reused, slideshow slides re-timed). Dashboard shows an EN/中文 toggle when present. A failure drops only the slide/scene that lost a line (story.ZH_MIN_KEEP=0.6 of them must survive for the variant to ship at all) — before 2026-08-06 ONE bad line out of sixteen dropped the whole 中文 track, because the cloud path returns a bare Chinese sentence instead of {\"lines\":[…]} on ~37% of calls and director._zh_salvage now accepts that.",
-  "enabled": true,
+  "_comment": "Mandarin variant of every briefing (disabled 2026-12-09 — EN-only production): when enabled, the FINISHED English narration is translated in one batched Gemma call (director.translate_lines - translation, NOT a separate Chinese screenplay, so the zh track stays 1:1 with the video), then edge-tts re-voices it and the same visuals are re-composed with zh audio+subtitles into briefing_<date>_zh.mp4 (slides/scenes stay English; wan raws are reused, slideshow slides re-timed). Dashboard shows an EN/中文 toggle when present. A failure drops only the slide/scene that lost a line (story.ZH_MIN_KEEP=0.6 of them must survive for the variant to ship at all) — before 2026-08-06 ONE bad line out of sixteen dropped the whole 中文 track, because the cloud path returns a bare Chinese sentence instead of {\"lines\":[…]} on ~37% of calls and director._zh_salvage now accepts that.",
+  "enabled": false,
   "voice": "zh-CN-YunyangNeural",
   "rate": "+5%",
   "timeout_s": 600,
@@ -235,7 +235,7 @@
   "_comment": "The host-PiP daily briefing (the ONE video per trading day since 2026-08-10). enabled=false here because production opts in via BRIEFING_HOST=1 in run_research_postmarket.sh; per_slide_secs is the narration budget per slide (overview, DESK and each symbol); zh=true renders the full 中文 variant alongside EN. stylist=true lets the presenter's stylist redesign the outfit daily from the real NYC weather (BRIEFING_STYLIST=0 or false here to disable; any failure falls back to the presenter's locked keyframe).",
   "enabled": false,
   "per_slide_secs": 30,
-  "zh": true,
+  "zh": false,
   "stylist": true,
   "host_json": "host2.json",
   "_host_json_comment": "Which presenter production renders — a presenter JSON under briefing/ (local-only, gitignored). 陈谷雨 (host2.json) since 2026-08-12. Required: generate.py, run_stylist.sh, web/server.py and voice.py resolve the presenter from this key and fail loudly when it is unset. BRIEFING_HOST_JSON overrides it for one run."
