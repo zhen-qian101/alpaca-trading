@@ -246,11 +246,13 @@
    2560,
    1408
   ],
+  "upscaler": "esrgan",
   "vsr_quality": "ULTRA"
  },
  "colab": {
-  "_comment": "Offloads host-mode Qwen3-TTS + LTX-2.3 22B clip generation to an ephemeral Google Colab GPU VM via the official google-colab-cli (~/.local/bin/colab) using isolated Application Default Credentials (~/.config/alpaca/colab/adc.json, mode 0600; mint once with `.venv/bin/python -m briefing.colab_worker auth`). Leaves broker keys, desk_probe (:8787), Ollama cloud keys, fast local nvvfx VSR upscaling, HyperFrames assembly, and YouTube tokens strictly on the home box. Automatically falls back to the local GPU if credentials are absent, capacity is unavailable, or a session drops mid-run (any clips already downloaded hit the local cache). Override per-run with BRIEFING_COLAB=1|0 or BRIEFING_COLAB_GPU=A100|H100|L4.",
+  "_comment": "Offloads host-mode Qwen3-TTS, LTX-2.3 22B clip generation, and RealESRGAN 2560x1408 upscaling to an ephemeral Google Colab GPU VM via the official google-colab-cli (~/.local/bin/colab) using isolated Application Default Credentials (~/.config/alpaca/colab/adc.json, mode 0600; mint once with `.venv/bin/python -m briefing.colab_worker auth`). Leaves broker keys, desk_probe (:8787), Ollama cloud keys, CPU HyperFrames assembly, and YouTube tokens strictly on the home box. Set local_gpu=false (retired local GPU mode) to keep all video/TTS/upscale/stylist GPU workloads off the home server; set local_gpu=true and fallback_local=true to re-enable local GPU fallback. Override per-run with BRIEFING_COLAB=1|0, BRIEFING_LOCAL_GPU=1|0, or BRIEFING_COLAB_GPU=A100|H100|L4.",
   "enabled": true,
+  "local_gpu": false,
   "cli": "~/.local/bin/colab",
   "cli_python": "~/.local/share/colab-cli/bin/python",
   "adc_file": "~/.config/alpaca/colab/adc.json",
@@ -260,7 +262,7 @@
    "L4"
   ],
   "high_mem": true,
-  "fallback_local": true,
+  "fallback_local": false,
   "exec_timeout_s": 10800
  },
  "audio_loudness": {

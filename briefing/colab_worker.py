@@ -95,6 +95,122 @@ LTX_WEIGHTS = [
         995_743_560,
     ),
 ]
+REALESRGAN_URL = (
+    "https://github.com/xinntao/Real-ESRGAN/releases/download/"
+    "v0.2.1/RealESRGAN_x2plus.pth"
+)
+REALESRGAN_BYTES = 67_061_725
+
+_ESRGAN_RUNNER_SRC = r"""
+import json, re, subprocess, threading, time
+from pathlib import Path
+import numpy as np
+import torch
+import imageio_ffmpeg
+from spandrel import ModelLoader
+
+def _read_exact(stream, n: int) -> bytes:
+    chunks, rem = [], n
+    while rem > 0:
+        chunk = stream.read(rem)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        rem -= len(chunk)
+    return b"".join(chunks)
+
+ff = imageio_ffmpeg.get_ffmpeg_exe()
+WORK = Path("/content/work")
+manifest = json.loads((WORK / "inputs" / "jobs.json").read_text())
+cw, ch = int(manifest["canvas"][0]), int(manifest["canvas"][1])
+u_jobs = [j for j in manifest["jobs"] if j.get("need_upscale")]
+
+desc = ModelLoader().load_from_file("/content/RealESRGAN_x2plus.pth").eval().to("cuda")
+use_half = bool(getattr(desc, "supports_half", False))
+if use_half:
+    desc = desc.half()
+scale = int(desc.scale)
+
+for idx, job in enumerate(u_jobs, 1):
+    sid = job["safe_id"]
+    outdir = WORK / "out" / sid
+    outdir.mkdir(parents=True, exist_ok=True)
+    src = outdir / "ltx_ia2v.mp4"
+    if not src.exists():
+        src = WORK / "inputs" / f"raw_{sid}.mp4"
+    dest = outdir / f"ltx_ia2v_{cw}x{ch}.mp4"
+
+    pr = subprocess.run([ff, "-i", str(src)], capture_output=True, text=True)
+    m_dim = re.search(r"Video:.*?(\d{3,4})x(\d{3,4})", pr.stderr)
+    sw, sh = (int(m_dim.group(1)), int(m_dim.group(2))) if m_dim else (1280, 704)
+    m_fps = re.search(r"(\d+(?:\.\d+)?) fps", pr.stderr)
+    fps = m_fps.group(1) if m_fps else "24"
+    ow, oh = sw * scale, sh * scale
+
+    print(
+        f"  [colab-upscale] {idx}/{len(u_jobs)} {job['id']}: "
+        f"{sw}x{sh} -> {cw}x{ch} (RealESRGAN x{scale}) …",
+        flush=True,
+    )
+    stop_hb = threading.Event()
+    t0 = time.time()
+    def _hb(s_id=job["id"], start_t=t0, ev=stop_hb):
+        while not ev.wait(20.0):
+            print(f"  [colab-upscale] {s_id}: upscaling … {int(time.time() - start_t)}s", flush=True)
+    th = threading.Thread(target=_hb, daemon=True)
+    th.start()
+
+    vf_args = ["-vf", f"scale={cw}:{ch}:flags=lanczos"] if (ow, oh) != (cw, ch) else []
+    dec = subprocess.Popen(
+        [ff, "-v", "error", "-i", str(src), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE,
+    )
+    enc = subprocess.Popen(
+        [ff, "-v", "error", "-y",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ow}x{oh}",
+         "-r", fps, "-i", "-",
+         "-i", str(src), "-map", "0:v", "-map", "1:a?",
+         *vf_args,
+         "-c:v", "libx264", "-crf", "16", "-preset", "fast",
+         "-pix_fmt", "yuv420p", "-c:a", "copy",
+         "-fps_mode", "passthrough", str(dest)],
+        stdin=subprocess.PIPE,
+    )
+    nbytes = sw * sh * 3
+    batch_n = 2
+    try:
+        assert dec.stdout is not None and enc.stdin is not None
+        with torch.inference_mode():
+            while True:
+                frames = []
+                for _ in range(batch_n):
+                    buf = _read_exact(dec.stdout, nbytes)
+                    if len(buf) < nbytes:
+                        break
+                    frames.append(np.frombuffer(buf, np.uint8).reshape(sh, sw, 3).copy())
+                if not frames:
+                    break
+                arr = np.stack(frames, axis=0)
+                x = torch.from_numpy(arr).to("cuda", non_blocking=True).permute(0, 3, 1, 2)
+                x = x.to(torch.float16 if use_half else torch.float32) / 255.0
+                y = desc(x.contiguous())
+                out_np = (y.clamp(0, 1) * 255.0).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                enc.stdin.write(out_np.tobytes())
+    finally:
+        stop_hb.set()
+        if enc.stdin:
+            enc.stdin.close()
+        enc_rc = enc.wait()
+        dec.wait()
+    if enc_rc != 0 or not dest.exists() or dest.stat().st_size == 0:
+        raise SystemExit(f"RealESRGAN upscale failed for {job['id']} (enc exit {enc_rc})")
+    print(
+        f"  [colab-upscale] {job['id']}: done in {time.time() - t0:.1f}s "
+        f"({dest.stat().st_size / 1e6:.2f} MB)",
+        flush=True,
+    )
+    print(f"COLAB_ARTIFACT_UPSCALE:{sid}", flush=True)
+"""
 
 PUBLIC_SCOPES = [
     "openid",
@@ -124,9 +240,19 @@ def ccfg(cfg: dict | None = None) -> dict:
         enabled = env_on.strip().lower() not in ("0", "false", "no", "off")
     else:
         enabled = bool(raw.get("enabled", True))
+    env_lg = os.environ.get("BRIEFING_LOCAL_GPU")
+    if env_lg is not None:
+        local_gpu = env_lg.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        local_gpu = bool(raw.get("local_gpu", True))
+    if "fallback_local" in raw:
+        fallback_local = bool(raw.get("fallback_local")) and local_gpu
+    else:
+        fallback_local = local_gpu
     gpu = os.environ.get("BRIEFING_COLAB_GPU") or raw.get("gpu", "A100")
     return {
         "enabled": enabled,
+        "local_gpu": local_gpu,
         "cli": Path(raw.get("cli", "~/.local/bin/colab")).expanduser(),
         "cli_python": Path(
             raw.get("cli_python", "~/.local/share/colab-cli/bin/python")
@@ -142,8 +268,8 @@ def ccfg(cfg: dict | None = None) -> dict:
             str(g).strip().upper() for g in raw.get("fallback_gpus", []) if g
         ],
         "high_mem": bool(raw.get("high_mem", True)),
-        "fallback_local": bool(raw.get("fallback_local", True)),
-        "exec_timeout_s": int(raw.get("exec_timeout_s", 7200)),
+        "fallback_local": fallback_local,
+        "exec_timeout_s": int(raw.get("exec_timeout_s", 10800)),
     }
 
 
@@ -169,10 +295,14 @@ def _colab_env(cc: dict) -> dict[str, str]:
     env = dict(os.environ)
     env["GOOGLE_APPLICATION_CREDENTIALS"] = str(cc["adc_file"])
     env["CLOUDSDK_CONFIG"] = str(cc["adc_file"].parent / "gcloud")
-    # Cap colab-cli's per-shape 503 backoff so out-of-capacity pools fail over
-    # quickly (to the next shape or local GPU) rather than stalling ~3.5m/shape.
-    env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
-    env.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
+    # When local GPU fallback is active, fail over quickly (~30s/shape); when the
+    # local GPU is retired, wait a bit more patiently for Colab pool capacity.
+    if cc.get("fallback_local", True):
+        env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
+        env.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
+    else:
+        env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "2")
+        env.setdefault("COLAB_CLI_RETRY_BACKOFF", "10")
     return env
 
 
@@ -714,6 +844,49 @@ for repo_id, hf_path, rel_dest, expected_bytes in weights:
             print(f"  [colab-ltx] WARNING: {{job['id']}} shipped best-effort seed={{best_seed}} (travel={{best_travel:.3f}})", flush=True)
 
         print(f"COLAB_ARTIFACT_CLIP:{{sid}}", flush=True)
+
+# --- Phase 4: RealESRGAN x2 GPU supersampling to host_pip canvas ---
+upscale_jobs = [j for j in jobs if j.get("need_upscale")]
+if upscale_jobs:
+    if clip_jobs:
+        from briefing import h3 as H3
+        cfg_c = json.loads((WORK / "briefing" / "config.json").read_text())
+        H3.stop_server(cfg_c)
+        gc.collect()
+    upy = Path("/content/comfy_venv/bin/python")
+    if not upy.exists():
+        print("  [colab-upscale] creating isolated RealESRGAN venv …", flush=True)
+        upy = _ensure_venv(
+            Path("/content/esrgan_venv"),
+            ["spandrel", "imageio-ffmpeg"],
+        )
+    esr_path = Path("/content/RealESRGAN_x2plus.pth")
+    if not (esr_path.exists() and esr_path.stat().st_size == {REALESRGAN_BYTES}):
+        print("  [colab-upscale] pulling RealESRGAN_x2plus.pth (67.1 MB) …", flush=True)
+        import urllib.request as _ureq
+        tmp_esr = Path("/content/RealESRGAN_x2plus.pth.part")
+        _ureq.urlretrieve({REALESRGAN_URL!r}, str(tmp_esr))
+        actual_esr = tmp_esr.stat().st_size
+        if actual_esr != {REALESRGAN_BYTES}:
+            raise SystemExit(
+                f"RealESRGAN size mismatch: got {{actual_esr}}, expected {REALESRGAN_BYTES}"
+            )
+        os.replace(tmp_esr, esr_path)
+
+    esr_runner = WORK / "run_esrgan.py"
+    esr_runner.write_text({_ESRGAN_RUNNER_SRC!r})
+    p_esr = subprocess.Popen(
+        [str(upy), "-u", str(esr_runner)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert p_esr.stdout is not None
+    for ln_esr in p_esr.stdout:
+        print(ln_esr, end="", flush=True)
+    if p_esr.wait() != 0:
+        raise SystemExit(f"RealESRGAN runner exited {{p_esr.returncode}}")
 """
 
 
@@ -751,61 +924,92 @@ def prewarm_host_clips(
     if desk_dg:
         slide_syms.append("DESK")
 
-    jobs: list[dict] = []
-    for sym in slide_syms:
-        is_desk = sym == "DESK"
-        base_sym = "DESK" if is_desk else safe_fn(sym)
-        for lang in langs:
-            beat = (decks.get(lang) or {}).get(sym)
-            if beat is None:
-                continue
-            sfx = "" if lang == "en" else "_zh"
-            safe_id = f"{base_sym}{sfx}"
-            wav = tmp / f"audio_{safe_id}.wav"
-            srt = tmp / f"audio_{safe_id}.srt"
-            tmeta = wav.with_suffix(".meta.json")
-            tkey = HB._sha(lang, beat["line"], HB.tts_version(lang), host_tag)
-            tts_cached = bool(
-                resume and wav.exists() and srt.exists() and HB.cache_ok(tmeta, tkey)
-            )
+    hp = dict(((cfg or {}).get("host_pip") or {}))
+    raw_canvas = hp.get("canvas")
+    canvas = (
+        [int(raw_canvas[0]), int(raw_canvas[1])]
+        if isinstance(raw_canvas, (list, tuple)) and len(raw_canvas) >= 2
+        else None
+    )
+    upscale_on_colab = bool(canvas) and (
+        not cc["local_gpu"]
+        or str(hp.get("upscaler", "vsr")).lower() == "esrgan"
+        or bool(((cfg or {}).get("colab") or {}).get("upscale", False))
+    )
 
-            outdir = tmp / f"host_{safe_id}"
-            prompt = HB.prepare_clip_prompt(beat, outdir, cfg, lang=lang, host=hostj)
-
-            mp4 = outdir / "ltx_ia2v.mp4"
-            cmeta = outdir / "ltx_ia2v.meta.json"
-            clip_cached = False
-            if tts_cached and resume and mp4.exists():
-                ckey = HB._sha(
-                    wav,
-                    prompt,
-                    day_kf,
-                    json.dumps(HB.LOCKED, sort_keys=True),
-                    (hostj or {}).get("name", ""),
+    def _collect_jobs() -> list[dict]:
+        pending: list[dict] = []
+        for sym in slide_syms:
+            is_desk = sym == "DESK"
+            base_sym = "DESK" if is_desk else safe_fn(sym)
+            for lang in langs:
+                beat = (decks.get(lang) or {}).get(sym)
+                if beat is None:
+                    continue
+                sfx = "" if lang == "en" else "_zh"
+                safe_id = f"{base_sym}{sfx}"
+                wav = tmp / f"audio_{safe_id}.wav"
+                srt = tmp / f"audio_{safe_id}.srt"
+                tmeta = wav.with_suffix(".meta.json")
+                tkey = HB._sha(lang, beat["line"], HB.tts_version(lang), host_tag)
+                tts_cached = bool(
+                    resume and wav.exists() and srt.exists() and HB.cache_ok(tmeta, tkey)
                 )
-                clip_cached = HB.cache_ok(cmeta, ckey)
 
-            if tts_cached and clip_cached:
-                continue
-            jobs.append(
-                {
-                    "id": sym,
-                    "safe_id": safe_id,
-                    "lang": lang,
-                    "line": beat["line"],
-                    "prompt": prompt,
-                    "need_tts": not tts_cached,
-                    "need_clip": not clip_cached,
-                    "wav": wav,
-                    "srt": srt,
-                    "tmeta": tmeta,
-                    "tkey": tkey,
-                    "outdir": outdir,
-                    "mp4": mp4,
-                    "cmeta": cmeta,
-                }
-            )
+                outdir = tmp / f"host_{safe_id}"
+                prompt = HB.prepare_clip_prompt(beat, outdir, cfg, lang=lang, host=hostj)
 
+                mp4 = outdir / "ltx_ia2v.mp4"
+                cmeta = outdir / "ltx_ia2v.meta.json"
+                clip_cached = False
+                if tts_cached and resume and mp4.exists():
+                    ckey = HB._sha(
+                        wav,
+                        prompt,
+                        day_kf,
+                        json.dumps(HB.LOCKED, sort_keys=True),
+                        (hostj or {}).get("name", ""),
+                    )
+                    clip_cached = HB.cache_ok(cmeta, ckey)
+
+                up_mp4: Path | None = None
+                up_meta: Path | None = None
+                upscale_cached = True
+                if upscale_on_colab and canvas is not None:
+                    cw, ch = canvas
+                    up_mp4 = outdir / f"ltx_ia2v_{cw}x{ch}.mp4"
+                    up_meta = up_mp4.with_suffix(".meta.json")
+                    upscale_cached = False
+                    if clip_cached and resume and up_mp4.exists():
+                        ukey = HB._sha(mp4, f"{cw}x{ch}", "esrgan-ss-v1")
+                        upscale_cached = HB.cache_ok(up_meta, ukey)
+
+                if tts_cached and clip_cached and upscale_cached:
+                    continue
+                pending.append(
+                    {
+                        "id": sym,
+                        "safe_id": safe_id,
+                        "lang": lang,
+                        "line": beat["line"],
+                        "prompt": prompt,
+                        "need_tts": not tts_cached,
+                        "need_clip": not clip_cached,
+                        "need_upscale": bool(upscale_on_colab and not upscale_cached),
+                        "wav": wav,
+                        "srt": srt,
+                        "tmeta": tmeta,
+                        "tkey": tkey,
+                        "outdir": outdir,
+                        "mp4": mp4,
+                        "cmeta": cmeta,
+                        "up_mp4": up_mp4,
+                        "up_meta": up_meta,
+                    }
+                )
+        return pending
+
+    jobs = _collect_jobs()
     if not jobs:
         log("  [colab] all host audio + LTX clips already cached locally — 0 units used")
         return True
@@ -827,222 +1031,265 @@ def prewarm_host_clips(
             return False
         raise SystemExit(f"  [colab] {msg}")
 
-    by_sid = {j["safe_id"]: j for j in jobs}
-    session_name = f"alpaca-briefing-{os.getpid()}-{int(time.time()) % 100000}"
-    allocated = False
-    try:
-        _allocate_session(cc, session_name, log=log)
-        allocated = True
-
-        with tempfile.TemporaryDirectory(prefix="alpaca_colab_") as stage_raw:
-            stage = Path(stage_raw)
-            bdir = stage / "briefing"
-            (bdir / "assets" / "models").mkdir(parents=True, exist_ok=True)
-            (bdir / "__init__.py").write_text("")
-
-            for mod in (
-                "voice.py",
-                "host_narration.py",
-                "ltx_story.py",
-                "ltx_ia2v_probe.py",
-                "h3.py",
-                "h3_lipsync_score.py",
-            ):
-                shutil.copy2(ROOT / "briefing" / mod, bdir / mod)
-            shutil.copy2(
-                ROOT / "briefing" / "assets" / "models" / "yunet.onnx",
-                bdir / "assets" / "models" / "yunet.onnx",
+    # When the local GPU is retired (`fallback_local=False`), allow one automatic
+    # fresh-VM resume pass if a Colab session is preempted partway through a batch.
+    max_sessions = 1 if cc["fallback_local"] else 2
+    last_exc: Exception | None = None
+    for attempt in range(1, max_sessions + 1):
+        if attempt > 1:
+            jobs = _collect_jobs()
+            if not jobs:
+                return True
+            log(
+                f"  [colab] resuming {len(jobs)} remaining slide(s) on a fresh Colab VM "
+                f"(attempt {attempt}/{max_sessions}) …"
             )
 
-            (bdir / "config.json").write_text(
-                json.dumps(
-                    {
-                        "host": {"host_json": "host_colab.json"},
-                        "h3": {
-                            "dir": "/content/ComfyUI",
-                            "python": "/content/comfy_venv/bin/python",
-                            "host": "127.0.0.1",
-                            "port": 8189,
-                            "start_timeout_s": 360,
-                            "gen_timeout_s": 2400,
+        by_sid = {j["safe_id"]: j for j in jobs}
+        session_name = f"alpaca-briefing-{os.getpid()}-{int(time.time()) % 100000}"
+        allocated = False
+        try:
+            _allocate_session(cc, session_name, log=log)
+            allocated = True
+
+            with tempfile.TemporaryDirectory(prefix="alpaca_colab_") as stage_raw:
+                stage = Path(stage_raw)
+                bdir = stage / "briefing"
+                (bdir / "assets" / "models").mkdir(parents=True, exist_ok=True)
+                (bdir / "__init__.py").write_text("")
+
+                for mod in (
+                    "voice.py",
+                    "host_narration.py",
+                    "ltx_story.py",
+                    "ltx_ia2v_probe.py",
+                    "h3.py",
+                    "h3_lipsync_score.py",
+                ):
+                    shutil.copy2(ROOT / "briefing" / mod, bdir / mod)
+                shutil.copy2(
+                    ROOT / "briefing" / "assets" / "models" / "yunet.onnx",
+                    bdir / "assets" / "models" / "yunet.onnx",
+                )
+
+                (bdir / "config.json").write_text(
+                    json.dumps(
+                        {
+                            "host": {"host_json": "host_colab.json"},
+                            "h3": {
+                                "dir": "/content/ComfyUI",
+                                "python": "/content/comfy_venv/bin/python",
+                                "host": "127.0.0.1",
+                                "port": 8189,
+                                "start_timeout_s": 360,
+                                "gen_timeout_s": 2400,
+                            },
                         },
-                    },
-                    indent=1,
+                        indent=1,
+                    )
                 )
-            )
 
-            vcfg = dict((hostj or {}).get("voice") or {})
-            host_colab: dict = {"name": (hostj or {}).get("name", ""), "voice": {}}
-            if any(j["need_tts"] for j in jobs):
-                ref_rel = vcfg.get("clone_ref")
-                if not ref_rel or not (ROOT / ref_rel).is_file():
-                    raise RuntimeError(f"presenter clone_ref missing: {ref_rel}")
-                shutil.copy2(ROOT / ref_rel, bdir / "assets" / "colab_clone_ref.wav")
-                host_colab["voice"] = {
-                    "engine": vcfg.get("engine", "qwen3-tts"),
-                    "clone_model": vcfg.get(
-                        "clone_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-                    ),
-                    "clone_ref": "briefing/assets/colab_clone_ref.wav",
-                    "clone_ref_text": vcfg.get("clone_ref_text", ""),
-                }
-                if vcfg.get("clone_ref_zh") and (ROOT / vcfg["clone_ref_zh"]).is_file():
-                    shutil.copy2(
-                        ROOT / vcfg["clone_ref_zh"],
-                        bdir / "assets" / "colab_clone_ref_zh.wav",
-                    )
-                    host_colab["voice"]["clone_ref_zh"] = (
-                        "briefing/assets/colab_clone_ref_zh.wav"
-                    )
-                    host_colab["voice"]["clone_ref_text_zh"] = vcfg.get(
-                        "clone_ref_text_zh", ""
-                    )
-            (bdir / "host_colab.json").write_text(
-                json.dumps(host_colab, ensure_ascii=False, indent=1)
-            )
-
-            idir = stage / "inputs"
-            idir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(day_kf, idir / "day_keyframe.png")
-            for j in jobs:
-                if not j["need_tts"] and j["wav"].is_file():
-                    shutil.copy2(j["wav"], idir / f"audio_{j['safe_id']}.wav")
-
-            serial_jobs = [
-                {
-                    "id": j["id"],
-                    "safe_id": j["safe_id"],
-                    "lang": j["lang"],
-                    "line": j["line"],
-                    "prompt": j["prompt"],
-                    "need_tts": j["need_tts"],
-                    "need_clip": j["need_clip"],
-                }
-                for j in jobs
-            ]
-            (idir / "jobs.json").write_text(
-                json.dumps(
-                    {
-                        "jobs": serial_jobs,
-                        "locked": HB.LOCKED,
-                        "qc_seeds": HB.QC_SEEDS,
-                    },
-                    ensure_ascii=False,
-                    indent=1,
-                )
-            )
-
-            bundle = stage / "bundle.tar.gz"
-            with tarfile.open(bundle, "w:gz") as tf:
-                tf.add(bdir, arcname="briefing")
-                tf.add(idir, arcname="inputs")
-
-            log(
-                f"  [colab] uploading job bundle ({bundle.stat().st_size / 1e6:.2f} MB, "
-                f"{len(jobs)} slide(s)) …"
-            )
-            _run_colab(
-                cc,
-                ["upload", "-s", session_name, str(bundle), "/content/bundle.tar.gz"],
-                timeout=300,
-            )
-
-            def _handle_artifact_line(marker: str) -> None:
-                if marker.startswith("COLAB_ARTIFACT_TTS:"):
-                    sid = marker.split(":", 1)[1].strip()
-                    j = by_sid[sid]
-                    _atomic_download(
-                        cc,
-                        session_name,
-                        f"/content/work/out/audio_{sid}.wav",
-                        j["wav"],
-                    )
-                    _atomic_download(
-                        cc,
-                        session_name,
-                        f"/content/work/out/audio_{sid}.srt",
-                        j["srt"],
-                    )
-                    HB.cache_write(j["tmeta"], j["tkey"], via="colab")
-                    log(f"  [colab] cached TTS audio_{sid}.wav")
-                elif marker.startswith("COLAB_ARTIFACT_CLIP:"):
-                    sid = marker.split(":", 1)[1].strip()
-                    j = by_sid[sid]
-                    qc_local = stage / f"qc_{sid}.json"
-                    _atomic_download(
-                        cc,
-                        session_name,
-                        f"/content/work/out/{sid}/qc.json",
-                        qc_local,
-                    )
-                    _atomic_download(
-                        cc,
-                        session_name,
-                        f"/content/work/out/{sid}/ltx_ia2v.mp4",
-                        j["mp4"],
-                    )
-                    qc = json.loads(qc_local.read_text())
-                    ckey = HB._sha(
-                        j["wav"],
-                        j["prompt"],
-                        day_kf,
-                        json.dumps(HB.LOCKED, sort_keys=True),
-                        (hostj or {}).get("name", ""),
-                    )
-                    extra = {
-                        "travel": qc.get("travel", -1.0),
-                        "win_min": qc.get("win_min", -1.0),
-                        "seed": qc.get("seed", HB.LOCKED["seed"]),
-                        "via": "colab",
+                vcfg = dict((hostj or {}).get("voice") or {})
+                host_colab: dict = {"name": (hostj or {}).get("name", ""), "voice": {}}
+                if any(j["need_tts"] for j in jobs):
+                    ref_rel = vcfg.get("clone_ref")
+                    if not ref_rel or not (ROOT / ref_rel).is_file():
+                        raise RuntimeError(f"presenter clone_ref missing: {ref_rel}")
+                    shutil.copy2(ROOT / ref_rel, bdir / "assets" / "colab_clone_ref.wav")
+                    host_colab["voice"] = {
+                        "engine": vcfg.get("engine", "qwen3-tts"),
+                        "clone_model": vcfg.get(
+                            "clone_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+                        ),
+                        "clone_ref": "briefing/assets/colab_clone_ref.wav",
+                        "clone_ref_text": vcfg.get("clone_ref_text", ""),
                     }
-                    if qc.get("best_effort"):
-                        extra["best_effort"] = True
-                    HB.cache_write(j["cmeta"], ckey, **extra)
-                    log(
-                        f"  [colab] cached {sid}: "
-                        f"{j['mp4'].stat().st_size / 1e6:.2f} MB "
-                        f"(seed={extra['seed']}, travel={extra['travel']:.3f})"
+                    if vcfg.get("clone_ref_zh") and (ROOT / vcfg["clone_ref_zh"]).is_file():
+                        shutil.copy2(
+                            ROOT / vcfg["clone_ref_zh"],
+                            bdir / "assets" / "colab_clone_ref_zh.wav",
+                        )
+                        host_colab["voice"]["clone_ref_zh"] = (
+                            "briefing/assets/colab_clone_ref_zh.wav"
+                        )
+                        host_colab["voice"]["clone_ref_text_zh"] = vcfg.get(
+                            "clone_ref_text_zh", ""
+                        )
+                (bdir / "host_colab.json").write_text(
+                    json.dumps(host_colab, ensure_ascii=False, indent=1)
+                )
+
+                idir = stage / "inputs"
+                idir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(day_kf, idir / "day_keyframe.png")
+                for j in jobs:
+                    if not j["need_tts"] and j["wav"].is_file():
+                        shutil.copy2(j["wav"], idir / f"audio_{j['safe_id']}.wav")
+                    if not j["need_clip"] and j["need_upscale"] and j["mp4"].is_file():
+                        shutil.copy2(j["mp4"], idir / f"raw_{j['safe_id']}.mp4")
+
+                serial_jobs = [
+                    {
+                        "id": j["id"],
+                        "safe_id": j["safe_id"],
+                        "lang": j["lang"],
+                        "line": j["line"],
+                        "prompt": j["prompt"],
+                        "need_tts": j["need_tts"],
+                        "need_clip": j["need_clip"],
+                        "need_upscale": j["need_upscale"],
+                    }
+                    for j in jobs
+                ]
+                (idir / "jobs.json").write_text(
+                    json.dumps(
+                        {
+                            "jobs": serial_jobs,
+                            "locked": HB.LOCKED,
+                            "qc_seeds": HB.QC_SEEDS,
+                            "canvas": canvas,
+                        },
+                        ensure_ascii=False,
+                        indent=1,
                     )
+                )
 
-            batch_script = stage / "remote_batch.py"
-            batch_script.write_text(_build_remote_batch_script())
-            _run_colab(
-                cc,
-                [
-                    "exec",
-                    "-s",
-                    session_name,
-                    "--timeout",
-                    "600",
-                    "-f",
-                    str(batch_script),
-                ],
-                timeout=cc["exec_timeout_s"],
-                stream=True,
-                on_line=_handle_artifact_line,
-            )
+                bundle = stage / "bundle.tar.gz"
+                with tarfile.open(bundle, "w:gz") as tf:
+                    tf.add(bdir, arcname="briefing")
+                    tf.add(idir, arcname="inputs")
 
-        # Verify every requested clip actually landed on disk.
-        missing = [
-            j["safe_id"]
-            for j in jobs
-            if (j["need_tts"] and not j["wav"].is_file())
-            or (j["need_clip"] and not j["mp4"].is_file())
-        ]
-        if missing:
-            raise RuntimeError(f"missing expected Colab outputs: {missing}")
-        return True
-    except Exception as exc:  # noqa: BLE001
-        if cc["fallback_local"]:
-            log(
-                f"  [colab] WARNING: offload interrupted ({type(exc).__name__}: {exc}) "
-                "— falling back to local GPU for any remaining clips"
-            )
-            return False
-        raise
-    finally:
-        if allocated:
-            _stop_session(cc, session_name, log=log)
+                log(
+                    f"  [colab] uploading job bundle ({bundle.stat().st_size / 1e6:.2f} MB, "
+                    f"{len(jobs)} slide(s)) …"
+                )
+                _run_colab(
+                    cc,
+                    ["upload", "-s", session_name, str(bundle), "/content/bundle.tar.gz"],
+                    timeout=300,
+                )
+
+                def _handle_artifact_line(marker: str) -> None:
+                    if marker.startswith("COLAB_ARTIFACT_TTS:"):
+                        sid = marker.split(":", 1)[1].strip()
+                        j = by_sid[sid]
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            f"/content/work/out/audio_{sid}.wav",
+                            j["wav"],
+                        )
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            f"/content/work/out/audio_{sid}.srt",
+                            j["srt"],
+                        )
+                        HB.cache_write(j["tmeta"], j["tkey"], via="colab")
+                        log(f"  [colab] cached TTS audio_{sid}.wav")
+                    elif marker.startswith("COLAB_ARTIFACT_CLIP:"):
+                        sid = marker.split(":", 1)[1].strip()
+                        j = by_sid[sid]
+                        qc_local = stage / f"qc_{sid}.json"
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            f"/content/work/out/{sid}/qc.json",
+                            qc_local,
+                        )
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            f"/content/work/out/{sid}/ltx_ia2v.mp4",
+                            j["mp4"],
+                        )
+                        qc = json.loads(qc_local.read_text())
+                        ckey = HB._sha(
+                            j["wav"],
+                            j["prompt"],
+                            day_kf,
+                            json.dumps(HB.LOCKED, sort_keys=True),
+                            (hostj or {}).get("name", ""),
+                        )
+                        extra = {
+                            "travel": qc.get("travel", -1.0),
+                            "win_min": qc.get("win_min", -1.0),
+                            "seed": qc.get("seed", HB.LOCKED["seed"]),
+                            "via": "colab",
+                        }
+                        if qc.get("best_effort"):
+                            extra["best_effort"] = True
+                        HB.cache_write(j["cmeta"], ckey, **extra)
+                        log(
+                            f"  [colab] cached {sid}: "
+                            f"{j['mp4'].stat().st_size / 1e6:.2f} MB "
+                            f"(seed={extra['seed']}, travel={extra['travel']:.3f})"
+                        )
+                    elif marker.startswith("COLAB_ARTIFACT_UPSCALE:"):
+                        sid = marker.split(":", 1)[1].strip()
+                        j = by_sid[sid]
+                        assert canvas is not None and j["up_mp4"] is not None and j["up_meta"] is not None
+                        cw, ch = canvas
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            f"/content/work/out/{sid}/ltx_ia2v_{cw}x{ch}.mp4",
+                            j["up_mp4"],
+                        )
+                        ukey = HB._sha(j["mp4"], f"{cw}x{ch}", "esrgan-ss-v1")
+                        HB.cache_write(j["up_meta"], ukey, via="colab")
+                        log(
+                            f"  [colab] cached upscale {sid} ({cw}x{ch}): "
+                            f"{j['up_mp4'].stat().st_size / 1e6:.2f} MB"
+                        )
+
+                batch_script = stage / "remote_batch.py"
+                batch_script.write_text(_build_remote_batch_script())
+                _run_colab(
+                    cc,
+                    [
+                        "exec",
+                        "-s",
+                        session_name,
+                        "--timeout",
+                        "600",
+                        "-f",
+                        str(batch_script),
+                    ],
+                    timeout=cc["exec_timeout_s"],
+                    stream=True,
+                    on_line=_handle_artifact_line,
+                )
+
+            missing = [
+                j["safe_id"]
+                for j in jobs
+                if (j["need_tts"] and not j["wav"].is_file())
+                or (j["need_clip"] and not j["mp4"].is_file())
+                or (j["need_upscale"] and (j["up_mp4"] is None or not j["up_mp4"].is_file()))
+            ]
+            if missing:
+                raise RuntimeError(f"missing expected Colab outputs: {missing}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < max_sessions:
+                log(
+                    f"  [colab] WARNING: session {attempt}/{max_sessions} interrupted "
+                    f"({type(exc).__name__}: {exc})"
+                )
+        finally:
+            if allocated:
+                _stop_session(cc, session_name, log=log)
+
+    assert last_exc is not None
+    if cc["fallback_local"]:
+        log(
+            f"  [colab] WARNING: offload interrupted ({type(last_exc).__name__}: {last_exc}) "
+            "— falling back to local GPU for any remaining clips"
+        )
+        return False
+    raise last_exc
 
 
 # ---------------------------------------------------------------------------

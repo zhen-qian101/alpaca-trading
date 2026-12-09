@@ -428,5 +428,117 @@ def test_allocate_session_skips_low_ram_standard_t4(tmp_path, monkeypatch):
     assert "--gpu" in tried[1] and "T4" in tried[1] and "--high-mem" in tried[1]
 
 
+def test_retired_local_gpu_streams_esrgan_upscale_and_resumes_on_second_vm(
+    tmp_path, monkeypatch
+):
+    """When `colab.local_gpu` is False:
+    1. `fallback_local` is automatically disabled and a mid-batch preemption
+       automatically allocates a 2nd Colab VM for ONLY the remaining uncached slide.
+    2. `COLAB_ARTIFACT_UPSCALE:<id>` downloads `ltx_ia2v_2560x1408.mp4` and stamps
+       an `esrgan-ss-v1` cache key that `HB.upscale_clip` accepts with zero local
+       GPU (`_vsr_supersample`) calls.
+    """
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        cfg["colab"]["local_gpu"] = False
+        cfg["colab"]["fallback_local"] = False
+        cfg["host_pip"] = {"canvas": [2560, 1408], "upscaler": "esrgan"}
+        CW._write_private_json(
+            adc,
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            },
+        )
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beats = {
+            "OVERVIEW": {"slide": "OVERVIEW", "line": "Slide one.", "mood": "calm"},
+            "MSFT": {"slide": "MSFT", "line": "Slide two.", "mood": "steady"},
+        }
+        host_tag = "host2.json:Test Host"
+        exec_count = 0
+        stop_count = 0
+
+        def fake_run_colab(
+            cc, args, *, timeout=300, stream=False, check=True, on_line=None
+        ):
+            nonlocal exec_count, stop_count
+            sub = args[0]
+            if sub in ("new", "upload"):
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "stop":
+                stop_count += 1
+                return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
+            if sub == "download":
+                remote, local = args[3], Path(args[4])
+                if remote.endswith(".wav"):
+                    local.write_bytes(b"fake-wav-" + remote.encode())
+                elif remote.endswith(".srt"):
+                    local.write_text("1\n00:00:00,000 --> 00:00:01,000\nLine.\n")
+                elif remote.endswith("qc.json"):
+                    local.write_text(
+                        json.dumps({"ok": True, "travel": 0.064, "win_min": 0.052, "seed": 4242})
+                    )
+                elif remote.endswith("ltx_ia2v_2560x1408.mp4"):
+                    local.write_bytes(b"fake-esrgan-2560x1408-" + remote.encode())
+                elif remote.endswith("ltx_ia2v.mp4"):
+                    local.write_bytes(b"fake-raw-1280x704-" + remote.encode())
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "exec":
+                exec_count += 1
+                assert on_line is not None
+                if exec_count == 1:
+                    on_line("COLAB_ARTIFACT_TTS:OVERVIEW")
+                    on_line("COLAB_ARTIFACT_TTS:MSFT")
+                    on_line("COLAB_ARTIFACT_CLIP:OVERVIEW")
+                    on_line("COLAB_ARTIFACT_UPSCALE:OVERVIEW")
+                    raise RuntimeError("Colab VM preempted before MSFT clip")
+                # Second VM resumes ONLY MSFT clip + upscale!
+                on_line("COLAB_ARTIFACT_CLIP:MSFT")
+                on_line("COLAB_ARTIFACT_UPSCALE:MSFT")
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            raise AssertionError(f"unexpected subcommand {args}")
+
+        monkeypatch.setattr(CW, "_run_colab", fake_run_colab)
+        monkeypatch.setattr(HB, "_video_dims", lambda _p: (1280, 704))
+        monkeypatch.setattr(
+            HB,
+            "_vsr_supersample",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("local GPU VSR must never be called when local_gpu=False")
+            ),
+        )
+
+        ok = CW.prewarm_host_clips(
+            scenes=[{"symbol": "OVERVIEW"}, {"symbol": "MSFT"}],
+            decks={"en": beats},
+            langs=["en"],
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag=host_tag,
+            safe_fn=lambda s: s,
+            resume=True,
+        )
+        assert ok is True
+        assert exec_count == 2
+        assert stop_count == 2
+
+        for sym in ("OVERVIEW", "MSFT"):
+            raw_mp4 = work_tmp / f"host_{sym}" / "ltx_ia2v.mp4"
+            up = HB.upscale_clip(raw_mp4, cfg)
+            assert up.name == "ltx_ia2v_2560x1408.mp4"
+            assert up.read_bytes().startswith(b"fake-esrgan-2560x1408-")
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+
+
 
 

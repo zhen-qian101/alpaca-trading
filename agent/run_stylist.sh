@@ -66,6 +66,19 @@ if [ "${BRIEFING_STYLIST:-1}" != "1" ] || [ "$ENABLED" != "1" ]; then
   exit 0
 fi
 
+LOCAL_GPU="$(.venv/bin/python -c "
+import json, os
+env = os.environ.get('BRIEFING_LOCAL_GPU')
+if env is not None:
+    print('0' if env.strip().lower() in ('0','false','no','off') else '1')
+else:
+    c = json.load(open('briefing/config.json')).get('colab', {})
+    print('1' if c.get('local_gpu', True) else '0')")"
+if [ "$LOCAL_GPU" != "1" ]; then
+  echo "[$(date -u +%FT%TZ)] local GPU retired (colab.local_gpu=false) — skipping local FLUX.2 klein stylist; locked look stands"
+  exit 0
+fi
+
 # The comfy env, not alpaca-media: draw_plate needs cv2, which alpaca-media
 # deliberately lacks. This is the same subprocess generate.py spawns, and
 # $COMFY_PYTHON overrides the env's python here as it does there

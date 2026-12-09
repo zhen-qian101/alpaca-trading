@@ -1614,6 +1614,9 @@ def main() -> None:
                 try:
                     if (HSTY.HISTORY_DIR / f"{date}.json").exists():
                         print(f"  [stylist] {date}: look already built")
+                    elif not HB.local_gpu_enabled(cfg):
+                        print(f"  [stylist] {date}: local GPU retired — "
+                              f"locked look stands")
                     else:
                         # comfy-env SUBPROCESS, the scorer pattern: draw_plate
                         # needs cv2, which alpaca-media deliberately lacks (the

@@ -192,6 +192,15 @@ def audio_mode() -> str:
     return LOCKED["audio_mode"]
 
 
+def local_gpu_enabled(cfg: dict | None = None) -> bool:
+    """Whether local CUDA workloads (nvvfx, local ComfyUI, local Qwen-TTS) are enabled."""
+    env = os.environ.get("BRIEFING_LOCAL_GPU")
+    if env is not None:
+        return env.strip().lower() not in ("0", "false", "no", "off")
+    raw = ((cfg or {}).get("colab") or {}) if cfg else {}
+    return bool(raw.get("local_gpu", True))
+
+
 _SLIDE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -982,6 +991,11 @@ def render_host_clip(beat: dict, wav: Path | None, outdir: Path, cfg: dict,
     if mp4.exists() and cache_ok(meta, ckey):
         print(f"  [host-clip] {outdir.name}: cached (inputs unchanged)")
         return upscale_clip(mp4, cfg)
+    if not local_gpu_enabled(cfg):
+        raise SystemExit(
+            f"  [host-clip] {outdir.name}: local GPU is retired (colab.local_gpu=false) "
+            "and clip was not pre-rendered on Google Colab"
+        )
     # ranked (worst-window, whole-clip) of the best failure so far, and its bytes
     best_rank, best_travel, best_win, best_bytes = (-1.0, -1.0), -1.0, -1.0, None
     seeds = [LOCKED["seed"] + i for i in range(QC_SEEDS)]
@@ -1097,6 +1111,28 @@ def upscale_clip(src: Path, cfg: dict | None = None) -> Path:
         return src
     dest = src.with_name(f"{src.stem}_{cw}x{ch}.mp4")
     meta = dest.with_suffix(".meta.json")
+    local_gpu = local_gpu_enabled(cfg)
+    how = str(hp.get("upscaler", "vsr" if local_gpu else "esrgan")).lower()
+    # Accept a Colab-upscaled RealESRGAN clip whenever local GPU is retired or esrgan is configured.
+    if not local_gpu or how == "esrgan":
+        esr_key = _sha(src, f"{cw}x{ch}", "esrgan-ss-v1")
+        if dest.exists() and cache_ok(meta, esr_key):
+            return dest
+    if not local_gpu:
+        lan_key = _sha(src, f"{cw}x{ch}", "lanczos-ss-v1")
+        if dest.exists() and cache_ok(meta, lan_key):
+            return dest
+        t0 = time.time()
+        try:
+            _lanczos_supersample(src, dest, cw, ch)
+        except Exception as e:  # noqa: BLE001 — degrade, never block the render
+            print(f"  [upscale] {src.parent.name}: cpu-lanczos FAILED "
+                  f"({type(e).__name__}: {e}) — shipping {sw}x{sh}")
+            return src
+        cache_write(meta, lan_key)
+        print(f"  [upscale] {src.parent.name}: {sw}x{sh} -> {cw}x{ch} "
+              f"(cpu-lanczos, {time.time() - t0:.1f}s)")
+        return dest
     # the BACKEND is in the key: a clip another upscaler made must not resume,
     # and neither must a canvas change
     ukey = _sha(src, f"{cw}x{ch}", "vsr-ss-v1")
@@ -1113,6 +1149,21 @@ def upscale_clip(src: Path, cfg: dict | None = None) -> Path:
     print(f"  [upscale] {src.parent.name}: {sw}x{sh} -> {cw}x{ch} "
           f"(vsr, {time.time() - t0:.1f}s)")
     return dest
+
+
+def _lanczos_supersample(src: Path, dest: Path, cw: int, ch: int) -> None:
+    """Pure-CPU ffmpeg Lanczos upscale fallback when the local GPU is retired."""
+    ff = _ffmpeg()
+    r = subprocess.run(
+        [ff, "-v", "error", "-y", "-i", str(src),
+         "-vf", f"scale={cw}:{ch}:flags=lanczos",
+         "-map", "0:v", "-map", "0:a?",
+         "-c:v", "libx264", "-crf", "16", "-preset", "medium",
+         "-pix_fmt", "yuv420p", "-c:a", "copy",
+         "-fps_mode", "passthrough", str(dest)],
+        capture_output=True, text=True)
+    if r.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError(f"lanczos produced no output: {r.stderr[-300:]}")
 
 
 # one effect per (size, quality) — load() builds a TensorRT engine, so rebuilding
