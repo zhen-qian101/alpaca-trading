@@ -250,9 +250,11 @@
   "vsr_quality": "ULTRA"
  },
  "colab": {
-  "_comment": "Offloads host-mode Qwen3-TTS, LTX-2.3 22B clip generation, and RealESRGAN 2560x1408 upscaling to an ephemeral Google Colab GPU VM via the official google-colab-cli (~/.local/bin/colab) using isolated Application Default Credentials (~/.config/alpaca/colab/adc.json, mode 0600; mint once with `.venv/bin/python -m briefing.colab_worker auth`). Leaves broker keys, desk_probe (:8787), Ollama cloud keys, CPU HyperFrames assembly, and YouTube tokens strictly on the home box. Set local_gpu=false (retired local GPU mode) to keep all video/TTS/upscale/stylist GPU workloads off the home server; set local_gpu=true and fallback_local=true to re-enable local GPU fallback. Override per-run with BRIEFING_COLAB=1|0, BRIEFING_LOCAL_GPU=1|0, or BRIEFING_COLAB_GPU=A100|H100|L4.",
+  "_comment": "Offloads host-mode Qwen3-TTS, LTX-2.3 22B clip generation, RealESRGAN 2560x1408 upscaling, HyperFrames slide assembly, and direct YouTube Data API v3 upload (using a just-in-time 1-hour ephemeral access_token minted locally so refresh_token and client_secret never leave the home box) to an ephemeral Google Colab GPU VM via the official google-colab-cli (~/.local/bin/colab) with isolated Application Default Credentials (~/.config/alpaca/colab/adc.json, mode 0600; mint once with `.venv/bin/python -m briefing.colab_worker auth`). Leaves broker keys, desk_probe (:8787), Ollama cloud keys, R2 push keys, and permanent YouTube credentials strictly on the home box. Override per-run with BRIEFING_COLAB=1|0, BRIEFING_LOCAL_GPU=1|0, BRIEFING_COLAB_ASSEMBLE=1|0, BRIEFING_COLAB_YOUTUBE=1|0, or BRIEFING_COLAB_GPU=A100|H100|L4.",
   "enabled": true,
   "local_gpu": false,
+  "assemble": true,
+  "youtube_upload": true,
   "cli": "~/.local/bin/colab",
   "cli_python": "~/.local/share/colab-cli/bin/python",
   "adc_file": "~/.config/alpaca/colab/adc.json",

@@ -1468,6 +1468,8 @@ def render_desk_scene(payload: dict, dg: dict, cues: list, wav: Path, srt: Path,
     if renders.exists():
         shutil.rmtree(renders)
     r = subprocess.run(["npm", "run", "render"], cwd=work,
+                       stdin=subprocess.DEVNULL,
+                       env={**os.environ, "CI": "1", "NO_COLOR": "1"},
                        capture_output=True, text=True)
     if r.returncode != 0:
         print(f"  [desk] hyperframes failed: {r.stderr[-300:]}")

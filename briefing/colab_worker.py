@@ -209,7 +209,258 @@ for idx, job in enumerate(u_jobs, 1):
         f"({dest.stat().st_size / 1e6:.2f} MB)",
         flush=True,
     )
-    print(f"COLAB_ARTIFACT_UPSCALE:{sid}", flush=True)
+    if not manifest.get("assembly"):
+        print(f"COLAB_ARTIFACT_UPSCALE:{sid}", flush=True)
+"""
+
+_ASSEMBLE_RUNNER_SRC = r"""
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from datetime import datetime, timezone
+from pathlib import Path
+import soundfile as sf
+
+os.environ["CI"] = "1"
+os.environ["NO_COLOR"] = "1"
+WORK = Path("/content/work")
+sys.path.insert(0, str(WORK))
+
+from briefing import generate as G
+from briefing import host_briefing as HB
+
+G.WORK = Path("/content/hf_work")
+(G.WORK / "assets").mkdir(parents=True, exist_ok=True)
+
+manifest = json.loads((WORK / "inputs" / "jobs.json").read_text())
+assembly = manifest["assembly"]
+acfg = assembly["cfg"]
+date = assembly["date"]
+stem = assembly["stem"]
+cw, ch = int(manifest["canvas"][0]), int(manifest["canvas"][1])
+kf = WORK / "inputs" / manifest["keyframe_name"]
+out_root = WORK / "out"
+out_root.mkdir(parents=True, exist_ok=True)
+
+def _resolve_audio(sid: str):
+    wav = out_root / f"audio_{sid}.wav"
+    if not wav.is_file():
+        wav = WORK / "inputs" / f"audio_{sid}.wav"
+    srt = out_root / f"audio_{sid}.srt"
+    if not srt.is_file():
+        srt = WORK / "inputs" / f"audio_{sid}.srt"
+    x, sr = sf.read(wav)
+    return wav, srt, len(x) / sr
+
+def _resolve_clip(sid: str) -> Path:
+    for cand in (
+        out_root / sid / f"ltx_ia2v_{cw}x{ch}.mp4",
+        WORK / "inputs" / f"up_{sid}.mp4",
+        out_root / sid / "ltx_ia2v.mp4",
+        WORK / "inputs" / f"raw_{sid}.mp4",
+    ):
+        if cand.is_file():
+            return cand
+    raise SystemExit(f"missing rendered host clip for {sid}")
+
+def _parse_cues(srt_path: Path) -> list:
+    cues = []
+    txt = srt_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    for m in re.finditer(
+        r"(\d+):(\d+):(\d+),(\d+) --> (\d+):(\d+):(\d+),(\d+)\n(.+)", txt
+    ):
+        g_ = [int(v) for v in m.groups()[:8]]
+        cues.append((
+            g_[0] * 3600 + g_[1] * 60 + g_[2] + g_[3] / 1000.0,
+            g_[4] * 3600 + g_[5] * 60 + g_[6] + g_[7] / 1000.0,
+            m.group(9),
+        ))
+    return cues
+
+desk_clip_path = None
+desk_meta = None
+desk_dg = assembly.get("desk_dg")
+desk_payload = assembly.get("desk_payload")
+desk_png = WORK / "inputs" / "desk.png"
+if desk_dg and desk_payload and desk_png.is_file():
+    desk_payload = dict(desk_payload)
+    desk_payload["image"] = {**(desk_payload.get("image") or {}), "path": str(desk_png)}
+    wav_d, srt_d, dur_d = _resolve_audio("DESK")
+    cues_d = _parse_cues(srt_d)
+    if not cues_d:
+        cues_d = [(0.0, dur_d, assembly.get("desk_line", ""))]
+    hclip_d = _resolve_clip("DESK")
+    dest_d = out_root / "clip_DESK.mp4"
+    print(f"  [colab-hf] rendering DESK slide ({dur_d:.1f}s) …", flush=True)
+    stop_dhb = threading.Event()
+    t0_d = time.time()
+    def _dhb(start_t=t0_d, ev=stop_dhb):
+        while not ev.wait(20.0):
+            print(f"  [colab-hf] DESK: rendering … {int(time.time() - start_t)}s", flush=True)
+    threading.Thread(target=_dhb, daemon=True).start()
+    try:
+        ok_d = HB.render_desk_scene(
+            desk_payload, desk_dg, cues_d, wav_d, srt_d, hclip_d, acfg, date, dest_d, keyframe=kf
+        )
+    finally:
+        stop_dhb.set()
+    if ok_d and dest_d.is_file():
+        desk_clip_path = dest_d
+        desk_meta = {
+            "symbol": "DESK",
+            "clip_file": dest_d.name,
+            "duration_s": round(dur_d, 2),
+            "bias": None,
+            "mood": assembly.get("desk_mood", "calm"),
+            "headline": "Her account, live",
+        }
+
+clip_paths = []
+clips_meta = []
+scenes_spec = assembly["scenes"]
+for idx, sc in enumerate(scenes_spec, 1):
+    sym = sc["symbol"]
+    sid = sc["safe_id"]
+    wav_s, srt_s, dur_s = _resolve_audio(sid)
+    hclip_s = _resolve_clip(sid)
+    sc_run = dict(sc)
+    sc_run["host_keyframe"] = kf
+    sc_run["host"] = {"en": {"keyframe": kf}}
+    imgs = G.generate_images([sc_run], out_root, acfg)[sym]
+    dest_s = out_root / f"clip_{sid}.mp4"
+    print(f"  [colab-hf] slide {idx}/{len(scenes_spec)}: {sym} ({dur_s:.1f}s) …", flush=True)
+    stop_shb = threading.Event()
+    t0_s = time.time()
+    def _shb(s_name=sym, start_t=t0_s, ev=stop_shb):
+        while not ev.wait(20.0):
+            print(f"  [colab-hf] {s_name}: compositing … {int(time.time() - start_t)}s", flush=True)
+    threading.Thread(target=_shb, daemon=True).start()
+    try:
+        G.render_clip(sc_run, wav_s, srt_s, imgs, dur_s, acfg, date, dest_s, pip=hclip_s)
+    finally:
+        stop_shb.set()
+    clip_paths.append(dest_s)
+    d_info = sc.get("director")
+    clips_meta.append({
+        "symbol": sym,
+        "clip_file": f"clip_{sid}.mp4",
+        "duration_s": round(dur_s, 2),
+        "bias": sc.get("bias"),
+        **({"mood": sc["mood"]} if sc.get("mood") else {}),
+        "headline": (
+            d_info["title"] if d_info and d_info.get("title") else G.headline_text(sc["note"])
+        ),
+    })
+    if sym == "OVERVIEW" and desk_clip_path is not None:
+        clip_paths.append(desk_clip_path)
+        if desk_meta is not None:
+            clips_meta.append(desk_meta)
+
+final_mp4 = out_root / f"{stem}.mp4"
+print(f"  [colab-hf] concatenating {len(clip_paths)} clip(s) + EBU R128 loudnorm -> {final_mp4.name} …", flush=True)
+G.concat_clips(clip_paths, final_mp4, acfg)
+final_dur = round(G._duration(final_mp4), 2)
+(out_root / "assembled_meta.json").write_text(
+    json.dumps({"duration_s": final_dur, "clips_meta": clips_meta}, ensure_ascii=False, indent=2)
+)
+print(f"  [colab-hf] assembled {final_mp4.name} ({final_dur:.1f}s, {final_mp4.stat().st_size / 1e6:.2f} MB)", flush=True)
+print("COLAB_ARTIFACT_ASSEMBLED", flush=True)
+
+yt_spec = assembly.get("youtube")
+if yt_spec:
+    tok_path = Path("/content/yt_ephemeral_token.json")
+    tok_path.unlink(missing_ok=True)
+    print("COLAB_READY_FOR_YOUTUBE", flush=True)
+    t_wait = time.time()
+    tok_payload = None
+    while (time.time() - t_wait) < 120.0:
+        if tok_path.is_file() and tok_path.stat().st_size > 0:
+            try:
+                tok_payload = json.loads(tok_path.read_text())
+                break
+            except ValueError:
+                pass
+        time.sleep(0.5)
+    tok_path.unlink(missing_ok=True)
+
+    if not tok_payload:
+        print("  [colab-yt] WARNING: timed out waiting for ephemeral YouTube access token — skipping upload", flush=True)
+    elif tok_payload.get("error"):
+        print(f"  [colab-yt] WARNING: YouTube token mint failed ({tok_payload['error']}) — skipping upload", flush=True)
+    else:
+        from google.oauth2.credentials import Credentials
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaFileUpload
+
+        creds = Credentials(token=tok_payload["access_token"])
+        del tok_payload
+        svc = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+        if yt_spec.get("mode") == "verify_only":
+            resp = svc.channels().list(part="id,snippet", mine=True).execute()
+            items = resp.get("items") or []
+            print(
+                "COLAB_YOUTUBE_VERIFIED:" + json.dumps({
+                    "ok": bool(items),
+                    "channel_count": len(items),
+                    "channel_id": items[0]["id"] if items else "",
+                }),
+                flush=True,
+            )
+        else:
+            print(f"  [colab-yt] uploading {final_mp4.name} directly from Colab to YouTube …", flush=True)
+            media = MediaFileUpload(str(final_mp4), chunksize=8 * 1024 * 1024, resumable=True, mimetype="video/mp4")
+            req = svc.videos().insert(
+                part="snippet,status",
+                body={"snippet": yt_spec["snippet"], "status": yt_spec["status"]},
+                media_body=media,
+            )
+            resp, last_pct = None, -1
+            while resp is None:
+                prog, resp = req.next_chunk()
+                if prog:
+                    pct = int(prog.progress() * 100)
+                    if pct >= last_pct + 20:
+                        print(f"  [colab-yt] upload … {pct}%", flush=True)
+                        last_pct = pct
+            vid = resp["id"]
+            posted_rec = {
+                "id": vid,
+                "url": f"https://youtu.be/{vid}",
+                "posted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "privacy": yt_spec["status"]["privacyStatus"],
+            }
+            # Persist video id to host IMMEDIATELY before thumbnail/readback can throw!
+            print("COLAB_YOUTUBE_UPLOADED:" + json.dumps(posted_rec), flush=True)
+
+            cov_in = WORK / "inputs" / "cover.png"
+            if cov_in.is_file():
+                try:
+                    thumb_path = cov_in
+                    if cov_in.stat().st_size > 2 * 1024 * 1024:
+                        from PIL import Image
+                        im = Image.open(cov_in).convert("RGB")
+                        jpg = Path(tempfile.gettempdir()) / "yt_thumb.jpg"
+                        for q in (92, 85, 78, 70, 60):
+                            im.save(jpg, "JPEG", quality=q, optimize=True)
+                            if jpg.stat().st_size <= 2 * 1024 * 1024:
+                                break
+                        thumb_path = jpg
+                    svc.thumbnails().set(
+                        videoId=vid, media_body=MediaFileUpload(str(thumb_path))
+                    ).execute()
+                except Exception as exc_th:
+                    print(f"  [colab-yt] WARNING: thumbnail not set ({type(exc_th).__name__}: {exc_th})", flush=True)
+
+            try:
+                rb = svc.videos().list(part="status", id=vid).execute()
+                rb_items = rb.get("items") or []
+                if rb_items:
+                    got_priv = (rb_items[0].get("status") or {}).get("privacyStatus")
+                    if got_priv:
+                        posted_rec["privacy"] = got_priv
+            except Exception:
+                pass
+            print(f"  [colab-yt] published -> https://youtu.be/{vid} (privacy={posted_rec['privacy']})", flush=True)
+            print("COLAB_YOUTUBE_DONE:" + json.dumps(posted_rec), flush=True)
 """
 
 PUBLIC_SCOPES = [
@@ -249,10 +500,22 @@ def ccfg(cfg: dict | None = None) -> dict:
         fallback_local = bool(raw.get("fallback_local")) and local_gpu
     else:
         fallback_local = local_gpu
+    env_asm = os.environ.get("BRIEFING_COLAB_ASSEMBLE")
+    if env_asm is not None:
+        assemble = env_asm.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        assemble = bool(raw.get("assemble", not local_gpu))
+    env_yt = os.environ.get("BRIEFING_COLAB_YOUTUBE")
+    if env_yt is not None:
+        youtube_upload = env_yt.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        youtube_upload = bool(raw.get("youtube_upload", assemble))
     gpu = os.environ.get("BRIEFING_COLAB_GPU") or raw.get("gpu", "A100")
     return {
         "enabled": enabled,
         "local_gpu": local_gpu,
+        "assemble": assemble,
+        "youtube_upload": youtube_upload,
         "cli": Path(raw.get("cli", "~/.local/bin/colab")).expanduser(),
         "cli_python": Path(
             raw.get("cli_python", "~/.local/share/colab-cli/bin/python")
@@ -341,7 +604,9 @@ def _run_colab(
             assert proc.stdout is not None
             for line in proc.stdout:
                 stripped = line.rstrip("\r\n")
-                if stripped.startswith("COLAB_ARTIFACT_"):
+                if stripped.startswith(
+                    ("COLAB_ARTIFACT_", "COLAB_READY_FOR_YOUTUBE", "COLAB_YOUTUBE_")
+                ):
                     if on_line is not None:
                         try:
                             on_line(stripped)
@@ -751,7 +1016,7 @@ for repo_id, hf_path, rel_dest, expected_bytes in weights:
     print("  [colab-comfy] ComfyUI :8189 ready", flush=True)
 
     # --- Phase 3: Render each clip + YuNet lip-sync QC + emit artifact signal ---
-    kf = WORK / "inputs" / "day_keyframe.png"
+    kf = WORK / "inputs" / manifest.get("keyframe_name", "day_keyframe.png")
     cvenv_py = str(cpy)
     for idx, job in enumerate(clip_jobs, 1):
         sid = job["safe_id"]
@@ -887,6 +1152,109 @@ if upscale_jobs:
         print(ln_esr, end="", flush=True)
     if p_esr.wait() != 0:
         raise SystemExit(f"RealESRGAN runner exited {{p_esr.returncode}}")
+
+# --- Phase 5 & 6: HyperFrames slide assembly + direct YouTube upload ---
+if manifest.get("assembly"):
+    asm = manifest["assembly"]
+    apt_pkgs = [
+        "ffmpeg", "fonts-noto-color-emoji", "fonts-dejavu-core", "fonts-noto-cjk",
+        "libnss3", "libnspr4", "libdrm2", "libxkbcommon0", "libxcomposite1",
+        "libxdamage1", "libxfixes3", "libxrandr2", "libgbm1", "libpango-1.0-0",
+        "libcairo2",
+    ]
+    for pair in (
+        ("libasound2t64", "libasound2"),
+        ("libatk1.0-0t64", "libatk1.0-0"),
+        ("libatk-bridge2.0-0t64", "libatk-bridge2.0-0"),
+        ("libcups2t64", "libcups2"),
+    ):
+        for cand in pair:
+            if subprocess.run(["apt-cache", "show", cand], capture_output=True).returncode == 0:
+                apt_pkgs.append(cand)
+                break
+    print("  [colab-hf] ensuring system fonts, ffmpeg, and Chrome dependencies …", flush=True)
+    subprocess.run(["apt-get", "update", "-qq"], check=False)
+    subprocess.run(
+        ["apt-get", "install", "-y", "-qq", *apt_pkgs],
+        env={{**os.environ, "DEBIAN_FRONTEND": "noninteractive"}},
+        check=False,
+    )
+    subprocess.run(["fc-cache", "-f"], check=False)
+
+    need_node = shutil.which("node") is None or shutil.which("npm") is None
+    if not need_node:
+        try:
+            nv = subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v")
+            need_node = int(nv.split(".")[0]) < 20
+        except Exception:
+            need_node = True
+    if need_node:
+        print("  [colab-hf] installing Node.js 22 LTS …", flush=True)
+        subprocess.run(
+            "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y -qq nodejs",
+            shell=True,
+            env={{**os.environ, "DEBIAN_FRONTEND": "noninteractive"}},
+            check=True,
+        )
+
+    hf_dir = Path("/content/hf_work")
+    (hf_dir / "assets").mkdir(parents=True, exist_ok=True)
+    hf_ver = asm.get("hyperframes_version", "0.7.65")
+    (hf_dir / "package.json").write_text(json.dumps({{
+        "name": "alpaca-briefing",
+        "private": True,
+        "type": "module",
+        "scripts": {{"render": "./node_modules/.bin/hyperframes render"}},
+    }}, indent=2))
+    (hf_dir / "hyperframes.json").write_text(json.dumps({{
+        "$schema": "https://hyperframes.heygen.com/schema/hyperframes.json",
+        "registry": "https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry",
+        "paths": {{"blocks": "compositions", "components": "compositions/components", "assets": "assets"}},
+        "media": {{"autoProxy": True}},
+    }}, indent=2))
+    hf_bin = hf_dir / "node_modules" / ".bin" / "hyperframes"
+    if not hf_bin.exists():
+        print(f"  [colab-hf] installing hyperframes@{{hf_ver}} + headless Chrome …", flush=True)
+        stop_hf_hb = threading.Event()
+        t0_hfi = time.time()
+        def _hfi_hb(start_t=t0_hfi, ev=stop_hf_hb):
+            while not ev.wait(20.0):
+                print(f"  [colab-hf] installing HyperFrames/Chrome … {{int(time.time() - start_t)}}s", flush=True)
+        threading.Thread(target=_hfi_hb, daemon=True).start()
+        try:
+            subprocess.run(
+                ["npm", "install", "--no-save", "--no-audit", "--no-fund", f"hyperframes@{{hf_ver}}"],
+                cwd=str(hf_dir), stdin=subprocess.DEVNULL,
+                env={{**os.environ, "CI": "1", "NO_COLOR": "1"}},
+                capture_output=True, text=True, check=True,
+            )
+            subprocess.run(
+                [str(hf_bin), "browser", "ensure"],
+                cwd=str(hf_dir), stdin=subprocess.DEVNULL,
+                env={{**os.environ, "CI": "1", "NO_COLOR": "1"}},
+                capture_output=True, text=True, check=True,
+            )
+        finally:
+            stop_hf_hb.set()
+
+    apy = _ensure_venv(
+        Path("/content/assemble_venv"),
+        ["pillow", "soundfile", "imageio-ffmpeg", "google-auth", "google-api-python-client"],
+    )
+    asm_runner = WORK / "run_assemble.py"
+    asm_runner.write_text({_ASSEMBLE_RUNNER_SRC!r})
+    p_asm = subprocess.Popen(
+        [str(apy), "-u", str(asm_runner)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert p_asm.stdout is not None
+    for ln_asm in p_asm.stdout:
+        print(ln_asm, end="", flush=True)
+    if p_asm.wait() != 0:
+        raise SystemExit(f"HyperFrames assembly runner exited {{p_asm.returncode}}")
 """
 
 
@@ -909,8 +1277,11 @@ def prewarm_host_clips(
     safe_fn: Callable[[str], str],
     resume: bool = True,
     log: Callable[[str], None] = print,
+    assembly_spec: dict | None = None,
+    out_result: dict | None = None,
 ) -> bool:
-    """Batch-render uncached host WAVs + raw LTX-2.3 clips on Google Colab."""
+    """Batch-render uncached host WAVs + LTX-2.3 clips (and optionally assemble
+    HyperFrames + upload directly to YouTube) on Google Colab."""
     from . import host_briefing as HB
 
     cc = ccfg(cfg)
@@ -931,8 +1302,10 @@ def prewarm_host_clips(
         if isinstance(raw_canvas, (list, tuple)) and len(raw_canvas) >= 2
         else None
     )
+    full_assemble = assembly_spec is not None
     upscale_on_colab = bool(canvas) and (
-        not cc["local_gpu"]
+        full_assemble
+        or not cc["local_gpu"]
         or str(hp.get("upscaler", "vsr")).lower() == "esrgan"
         or bool(((cfg or {}).get("colab") or {}).get("upscale", False))
     )
@@ -984,7 +1357,7 @@ def prewarm_host_clips(
                         ukey = HB._sha(mp4, f"{cw}x{ch}", "esrgan-ss-v1")
                         upscale_cached = HB.cache_ok(up_meta, ukey)
 
-                if tts_cached and clip_cached and upscale_cached:
+                if not full_assemble and tts_cached and clip_cached and upscale_cached:
                     continue
                 pending.append(
                     {
@@ -1058,15 +1431,26 @@ def prewarm_host_clips(
                 (bdir / "assets" / "models").mkdir(parents=True, exist_ok=True)
                 (bdir / "__init__.py").write_text("")
 
-                for mod in (
-                    "voice.py",
-                    "host_narration.py",
-                    "ltx_story.py",
-                    "ltx_ia2v_probe.py",
-                    "h3.py",
-                    "h3_lipsync_score.py",
-                ):
-                    shutil.copy2(ROOT / "briefing" / mod, bdir / mod)
+                if full_assemble:
+                    mods = [
+                        p.name
+                        for p in sorted((ROOT / "briefing").glob("*.py"))
+                        if p.name
+                        not in ("__init__.py", "colab_worker.py", "publish_youtube.py", "desk_probe.py")
+                    ]
+                else:
+                    mods = [
+                        "voice.py",
+                        "host_narration.py",
+                        "ltx_story.py",
+                        "ltx_ia2v_probe.py",
+                        "h3.py",
+                        "h3_lipsync_score.py",
+                    ]
+                for mod in mods:
+                    src_mod = ROOT / "briefing" / mod
+                    if src_mod.is_file():
+                        shutil.copy2(src_mod, bdir / mod)
                 shutil.copy2(
                     ROOT / "briefing" / "assets" / "models" / "yunet.onnx",
                     bdir / "assets" / "models" / "yunet.onnx",
@@ -1121,12 +1505,31 @@ def prewarm_host_clips(
 
                 idir = stage / "inputs"
                 idir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(day_kf, idir / "day_keyframe.png")
+                kf_name = day_kf.name if full_assemble else "day_keyframe.png"
+                shutil.copy2(day_kf, idir / kf_name)
+                if full_assemble and assembly_spec is not None:
+                    d_png = assembly_spec.get("desk_png")
+                    if isinstance(d_png, Path) and d_png.is_file():
+                        shutil.copy2(d_png, idir / "desk.png")
+                    c_png = assembly_spec.get("cover_png")
+                    if isinstance(c_png, Path) and c_png.is_file():
+                        shutil.copy2(c_png, idir / "cover.png")
+
                 for j in jobs:
                     if not j["need_tts"] and j["wav"].is_file():
                         shutil.copy2(j["wav"], idir / f"audio_{j['safe_id']}.wav")
-                    if not j["need_clip"] and j["need_upscale"] and j["mp4"].is_file():
-                        shutil.copy2(j["mp4"], idir / f"raw_{j['safe_id']}.mp4")
+                        if j["srt"].is_file():
+                            shutil.copy2(j["srt"], idir / f"audio_{j['safe_id']}.srt")
+                    if not j["need_clip"]:
+                        if (
+                            full_assemble
+                            and not j["need_upscale"]
+                            and j["up_mp4"] is not None
+                            and j["up_mp4"].is_file()
+                        ):
+                            shutil.copy2(j["up_mp4"], idir / f"up_{j['safe_id']}.mp4")
+                        elif j["mp4"].is_file() and (j["need_upscale"] or full_assemble):
+                            shutil.copy2(j["mp4"], idir / f"raw_{j['safe_id']}.mp4")
 
                 serial_jobs = [
                     {
@@ -1141,17 +1544,17 @@ def prewarm_host_clips(
                     }
                     for j in jobs
                 ]
+                manifest_payload: dict = {
+                    "jobs": serial_jobs,
+                    "locked": HB.LOCKED,
+                    "qc_seeds": HB.QC_SEEDS,
+                    "canvas": canvas,
+                    "keyframe_name": kf_name,
+                }
+                if full_assemble and assembly_spec is not None:
+                    manifest_payload["assembly"] = assembly_spec["remote"]
                 (idir / "jobs.json").write_text(
-                    json.dumps(
-                        {
-                            "jobs": serial_jobs,
-                            "locked": HB.LOCKED,
-                            "qc_seeds": HB.QC_SEEDS,
-                            "canvas": canvas,
-                        },
-                        ensure_ascii=False,
-                        indent=1,
-                    )
+                    json.dumps(manifest_payload, ensure_ascii=False, indent=1)
                 )
 
                 bundle = stage / "bundle.tar.gz"
@@ -1242,6 +1645,71 @@ def prewarm_host_clips(
                             f"  [colab] cached upscale {sid} ({cw}x{ch}): "
                             f"{j['up_mp4'].stat().st_size / 1e6:.2f} MB"
                         )
+                    elif marker == "COLAB_ARTIFACT_ASSEMBLED":
+                        assert assembly_spec is not None
+                        stem_name = assembly_spec["remote"]["stem"]
+                        final_dest: Path = assembly_spec["final_mp4"]
+                        meta_local = stage / "assembled_meta.json"
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            f"/content/work/out/{stem_name}.mp4",
+                            final_dest,
+                        )
+                        _atomic_download(
+                            cc,
+                            session_name,
+                            "/content/work/out/assembled_meta.json",
+                            meta_local,
+                        )
+                        if out_result is not None:
+                            out_result["assembled"] = json.loads(meta_local.read_text())
+                        log(
+                            f"  [colab] downloaded final {final_dest.name} "
+                            f"({final_dest.stat().st_size / 1e6:.2f} MB)"
+                        )
+                    elif marker == "COLAB_READY_FOR_YOUTUBE":
+                        assert assembly_spec is not None
+                        mint_fn = assembly_spec.get("mint_token_fn")
+                        try:
+                            tok_payload = mint_fn() if callable(mint_fn) else {"error": "no token minter"}
+                        except Exception as exc_tok:  # noqa: BLE001
+                            tok_payload = {"error": f"{type(exc_tok).__name__}: {exc_tok}"}
+                        # Hard invariant: permanent OAuth secrets must never leave local disk.
+                        if "refresh_token" in tok_payload or "client_secret" in tok_payload:
+                            raise RuntimeError(
+                                "refusing to upload permanent YouTube credentials to Colab"
+                            )
+                        tok_tmp = stage / "yt_ephemeral_token.json"
+                        try:
+                            _write_private_json(tok_tmp, tok_payload)
+                            _run_colab(
+                                cc,
+                                [
+                                    "upload",
+                                    "-s",
+                                    session_name,
+                                    str(tok_tmp),
+                                    "/content/yt_ephemeral_token.json",
+                                ],
+                                timeout=60,
+                            )
+                        finally:
+                            tok_tmp.unlink(missing_ok=True)
+                    elif marker.startswith("COLAB_YOUTUBE_UPLOADED:") or marker.startswith(
+                        "COLAB_YOUTUBE_DONE:"
+                    ):
+                        rec = json.loads(marker.split(":", 1)[1].strip())
+                        if out_result is not None:
+                            out_result["youtube"] = {"en": rec}
+                        if assembly_spec is not None and assembly_spec.get("yt_sidecar"):
+                            _write_private_json(
+                                Path(assembly_spec["yt_sidecar"]), {"en": rec}
+                            )
+                    elif marker.startswith("COLAB_YOUTUBE_VERIFIED:"):
+                        rec = json.loads(marker.split(":", 1)[1].strip())
+                        if out_result is not None:
+                            out_result["youtube_verified"] = rec
 
                 batch_script = stage / "remote_batch.py"
                 batch_script.write_text(_build_remote_batch_script())
@@ -1261,15 +1729,22 @@ def prewarm_host_clips(
                     on_line=_handle_artifact_line,
                 )
 
-            missing = [
-                j["safe_id"]
-                for j in jobs
-                if (j["need_tts"] and not j["wav"].is_file())
-                or (j["need_clip"] and not j["mp4"].is_file())
-                or (j["need_upscale"] and (j["up_mp4"] is None or not j["up_mp4"].is_file()))
-            ]
-            if missing:
-                raise RuntimeError(f"missing expected Colab outputs: {missing}")
+            if full_assemble and assembly_spec is not None:
+                final_dest = assembly_spec["final_mp4"]
+                if not final_dest.is_file() or (
+                    out_result is not None and "assembled" not in out_result
+                ):
+                    raise RuntimeError(f"missing assembled Colab output {final_dest.name}")
+            else:
+                missing = [
+                    j["safe_id"]
+                    for j in jobs
+                    if (j["need_tts"] and not j["wav"].is_file())
+                    or (j["need_clip"] and not j["mp4"].is_file())
+                    or (j["need_upscale"] and (j["up_mp4"] is None or not j["up_mp4"].is_file()))
+                ]
+                if missing:
+                    raise RuntimeError(f"missing expected Colab outputs: {missing}")
             return True
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -1290,6 +1765,128 @@ def prewarm_host_clips(
         )
         return False
     raise last_exc
+
+
+def assemble_and_publish_on_colab(
+    *,
+    scenes: list[dict],
+    decks: dict[str, dict],
+    langs: list[str],
+    desk_payload: dict | None,
+    desk_dg: dict | None,
+    tmp: Path,
+    cfg: dict,
+    day_kf: Path,
+    hostj: dict,
+    host_path: Path,
+    host_tag: str,
+    date: str,
+    stem: str,
+    final_mp4: Path,
+    cover_png: Path | None,
+    yt_spec: dict | None,
+    mint_token_fn: Callable[[], dict] | None,
+    yt_sidecar: Path | None,
+    safe_fn: Callable[[str], str],
+    resume: bool = True,
+    log: Callable[[str], None] = print,
+) -> dict | None:
+    """Run the complete English host pipeline (TTS -> LTX-2.3 -> RealESRGAN ->
+    HyperFrames assembly + concat/loudnorm -> optional direct YouTube upload via
+    just-in-time 1h ephemeral access_token) inside one Google Colab VM session.
+
+    Returns ``{"assembled": {"duration_s": ..., "clips_meta": [...]}, "youtube": ...}``
+    on success, or ``None`` when ``fallback_local`` is True and Colab fell back.
+    """
+    desk_png: Path | None = None
+    clean_desk_payload: dict | None = None
+    if desk_payload and isinstance(desk_payload.get("image"), dict):
+        raw_p = desk_payload["image"].get("path")
+        if raw_p and Path(raw_p).is_file():
+            desk_png = Path(raw_p)
+            clean_desk_payload = {
+                **desk_payload,
+                "image": {
+                    k: v for k, v in desk_payload["image"].items() if k != "path"
+                },
+            }
+
+    serial_scenes = []
+    for sc in scenes:
+        sym = sc["symbol"]
+        en_beat = (decks.get("en") or {}).get(sym) or {}
+        serial_scenes.append(
+            {
+                "symbol": sym,
+                "safe_id": safe_fn(sym),
+                "bias": sc.get("bias"),
+                "limit": sc.get("limit"),
+                "note": sc.get("note", ""),
+                "mood": en_beat.get("mood"),
+                "director": sc.get("director"),
+                "brief": sc.get("brief"),
+                **({"desk_hero": sc["desk_hero"]} if sc.get("desk_hero") else {}),
+            }
+        )
+
+    desk_beat = (decks.get("en") or {}).get("DESK") or {}
+    clean_cfg = {
+        k: v
+        for k, v in (cfg or {}).items()
+        if k
+        in (
+            "width",
+            "height",
+            "fps",
+            "subtitles",
+            "subtitle_fontsize",
+            "subtitle_margin_v",
+            "host_pip",
+            "audio_loudness",
+            "desk",
+        )
+    }
+
+    assembly_spec = {
+        "final_mp4": final_mp4,
+        "desk_png": desk_png,
+        "cover_png": cover_png if (cover_png and cover_png.is_file()) else None,
+        "mint_token_fn": mint_token_fn,
+        "yt_sidecar": yt_sidecar,
+        "remote": {
+            "date": date,
+            "stem": stem,
+            "hyperframes_version": (cfg or {}).get("hyperframes_version", "0.7.65"),
+            "cfg": clean_cfg,
+            "scenes": serial_scenes,
+            "desk_dg": desk_dg,
+            "desk_payload": clean_desk_payload,
+            "desk_line": desk_beat.get("line", ""),
+            "desk_mood": desk_beat.get("mood", "calm"),
+            "youtube": yt_spec,
+        },
+    }
+    result: dict = {}
+    ok = prewarm_host_clips(
+        scenes=scenes,
+        decks=decks,
+        langs=langs,
+        desk_dg=desk_dg,
+        tmp=tmp,
+        cfg=cfg,
+        day_kf=day_kf,
+        hostj=hostj,
+        host_path=host_path,
+        host_tag=host_tag,
+        safe_fn=safe_fn,
+        resume=resume,
+        log=log,
+        assembly_spec=assembly_spec,
+        out_result=result,
+    )
+    if not ok:
+        return None
+    return result
 
 
 # ---------------------------------------------------------------------------

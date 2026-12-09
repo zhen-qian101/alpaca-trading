@@ -125,6 +125,34 @@ def _credentials(cfg: dict, *, interactive: bool = False, port: int = 8080):
     return creds
 
 
+def mint_ephemeral_access_token(cfg: dict) -> dict:
+    """Refresh local YouTube OAuth credentials and return ONLY a short-lived (~1h)
+    bearer ``access_token``. Permanent ``refresh_token`` and ``client_secret``
+    never leave local disk."""
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+
+    _, token = _paths(cfg)
+    if not token.exists():
+        raise RuntimeError(
+            f"no usable YouTube credentials at {token} "
+            "(run `python -m briefing.publish_youtube auth`)"
+        )
+    creds = Credentials.from_authorized_user_file(str(token), SCOPES)
+    if creds.refresh_token:
+        creds.refresh(Request())
+        token.write_text(creds.to_json())
+        try:
+            token.chmod(0o600)
+        except OSError:
+            pass
+    elif not creds.valid:
+        raise RuntimeError(f"YouTube token at {token} is expired and lacks refresh_token")
+    if not creds.token:
+        raise RuntimeError("failed to mint YouTube OAuth access_token")
+    return {"access_token": creds.token}
+
+
 def _manual_auth(cfg: dict, response: Optional[str] = None, port: int = 8080) -> None:
     """Two-step OAuth that needs no SSH tunnel.
 

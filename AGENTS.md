@@ -24,7 +24,7 @@ Read-only views:
   web/public_export.py  home cron (every 15 min) → public Cloudflare R2 → apps/portfolio (static Worker)
 
 Offline video pipeline:
-  briefing/             post-market recap (Qwen3-TTS + LTX-2.3 + RealESRGAN on Google Colab + CPU HyperFrames)
+  briefing/             post-market recap (Qwen3-TTS + LTX-2.3 + RealESRGAN + HyperFrames + direct YouTube upload on Google Colab)
 ```
 
 ## Non-Negotiable Safety Invariants
