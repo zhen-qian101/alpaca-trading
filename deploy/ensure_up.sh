@@ -161,7 +161,11 @@ if [[ "$MODE" == "check" ]]; then
   else
     echo "watchdog: has never run a pass"
   fi
-  echo "gpu: $(timeout 20 nvidia-smi --query-gpu=name,power.limit --format=csv,noheader 2>/dev/null || echo 'NOT VISIBLE (the recap render would fail)')"
+  if python3 -c "import json; exit(0 if not json.load(open('briefing/config.json')).get('colab',{}).get('local_gpu',True) else 1)" 2>/dev/null; then
+    echo "gpu: retired locally (offloaded to Google Colab)"
+  else
+    echo "gpu: $(timeout 20 nvidia-smi --query-gpu=name,power.limit --format=csv,noheader 2>/dev/null || echo 'NOT VISIBLE (the recap render would fail)')"
+  fi
   harness="${AGENT_HARNESS:-agy}"
   if [[ "$harness" == "claude" ]]; then
     exp="$(python3 -c 'import json,os,time; d=json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]["refreshTokenExpiresAt"]; print(f"{(d/1000-time.time())/86400:.1f} days")' 2>/dev/null)"
@@ -197,8 +201,10 @@ if [[ "$MODE" == "boot" ]]; then
   log "boot pass (up since $(uptime -s))"
   for _ in $(seq 1 60); do data_disk_ok && break; sleep 10; done
   for _ in $(seq 1 30); do getent ahosts paper-api.alpaca.markets >/dev/null && break; sleep 10; done
-  timeout 20 nvidia-smi --query-gpu=power.limit --format=csv,noheader >/dev/null 2>&1 \
-    || log "WARNING: GPU not visible; the recap render will fail until the driver is back"
+  if ! python3 -c "import json; exit(0 if not json.load(open('briefing/config.json')).get('colab',{}).get('local_gpu',True) else 1)" 2>/dev/null; then
+    timeout 20 nvidia-smi --query-gpu=power.limit --format=csv,noheader >/dev/null 2>&1 \
+      || log "WARNING: GPU not visible; the recap render will fail until the driver is back"
+  fi
   touch "$STATE_DIR/last_pass"
 fi
 
