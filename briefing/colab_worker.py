@@ -12,15 +12,16 @@ Design invariants:
    short voice-clone reference WAV, pure briefing render modules, and the text
    prompts leave this host. Broker keys, ``127.0.0.1:8787`` ``desk_probe``,
    Ollama cloud device keys, and ``briefing/.youtube/`` never touch Colab.
-2. **Guaranteed VM teardown.** Every allocated Colab session is wrapped in both
-   ``try ... finally: colab stop`` and an ``atexit`` guard so crashed or
-   interrupted runs never leak idle compute units.
-3. **Incremental per-clip persistence + automatic local fallback.** Each slide's
-   synthesised WAV/SRT and ``ltx_ia2v.mp4`` are downloaded and stamped with the
-   exact local ``host_briefing`` SHA-1 cache keys (``tkey`` / ``ckey``)
-   immediately upon completion. If Colab capacity is unavailable, credentials
-   are not yet configured, or a runtime is preempted mid-batch, ``generate.py``
-   seamlessly renders only the remaining uncached clips on the local GPU.
+2. **Single-exec streaming + guaranteed VM teardown.** Runs the entire remote
+   batch inside ONE ``colab exec`` session (avoiding ``jupyter-kernel-client``
+   re-attach drops) while streaming ``COLAB_ARTIFACT_TTS:<id>`` and
+   ``COLAB_ARTIFACT_CLIP:<id>`` markers so the host immediately downloads and
+   cache-stamps each WAV/SRT and ``ltx_ia2v.mp4`` over REST ``/api/contents/``
+   as soon as each slide finishes. Every allocated VM is wrapped in both
+   ``try ... finally: colab stop`` and an ``atexit`` guard.
+3. **Automatic local fallback.** If Colab capacity is unavailable, credentials
+   are absent, or a runtime is preempted mid-batch, ``generate.py`` seamlessly
+   renders only the remaining uncached clips on the local GPU.
 
 CLI usage:
     .venv/bin/python -m briefing.colab_worker auth              # interactive 1-step OAuth
@@ -41,6 +42,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -104,7 +106,6 @@ PUBLIC_SCOPES = [
 ]
 REMOTE_REDIRECT_URI = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
 
-# Active sessions tracked for emergency atexit teardown.
 _ACTIVE_SESSIONS: list[tuple[dict, str]] = []
 
 
@@ -138,11 +139,11 @@ def ccfg(cfg: dict | None = None) -> dict:
         ).expanduser(),
         "gpu": str(gpu).strip().upper(),
         "fallback_gpus": [
-            str(g).strip().upper() for g in raw.get("fallback_gpus", ["L4"]) if g
+            str(g).strip().upper() for g in raw.get("fallback_gpus", []) if g
         ],
         "high_mem": bool(raw.get("high_mem", True)),
         "fallback_local": bool(raw.get("fallback_local", True)),
-        "exec_timeout_s": int(raw.get("exec_timeout_s", 5400)),
+        "exec_timeout_s": int(raw.get("exec_timeout_s", 7200)),
     }
 
 
@@ -168,6 +169,10 @@ def _colab_env(cc: dict) -> dict[str, str]:
     env = dict(os.environ)
     env["GOOGLE_APPLICATION_CREDENTIALS"] = str(cc["adc_file"])
     env["CLOUDSDK_CONFIG"] = str(cc["adc_file"].parent / "gcloud")
+    # Cap colab-cli's per-shape 503 backoff so out-of-capacity pools fail over
+    # quickly (to the next shape or local GPU) rather than stalling ~3.5m/shape.
+    env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
+    env.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
     return env
 
 
@@ -178,6 +183,7 @@ def _run_colab(
     timeout: float | None = 300,
     stream: bool = False,
     check: bool = True,
+    on_line: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess:
     """Invoke ``colab --config <state_file> --auth=adc <args...>``."""
     _ensure_private_dir(cc["state_file"].parent)
@@ -189,10 +195,76 @@ def _run_colab(
         *args,
     ]
     if stream:
-        proc = subprocess.run(cmd, env=_colab_env(cc), timeout=timeout)
-        if check and proc.returncode != 0:
-            raise RuntimeError(f"colab {' '.join(args[:2])} exited {proc.returncode}")
-        return proc
+        proc = subprocess.Popen(
+            cmd,
+            env=_colab_env(cc),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        fatal_seen_at: list[float] = []
+        hook_errors: list[BaseException] = []
+        tail_lines: list[str] = []
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stripped = line.rstrip("\r\n")
+                if stripped.startswith("COLAB_ARTIFACT_"):
+                    if on_line is not None:
+                        try:
+                            on_line(stripped)
+                        except BaseException as exc:  # noqa: BLE001
+                            hook_errors.append(exc)
+                    continue
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                tail_lines.append(stripped)
+                if len(tail_lines) > 50:
+                    del tail_lines[:-50]
+                if (
+                    "RuntimeError: Connection was lost." in stripped
+                    or "TimeoutError: Timeout waiting for" in stripped
+                    or "Kernel died before" in stripped
+                ) and not fatal_seen_at:
+                    fatal_seen_at.append(time.monotonic())
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        killed_hung = False
+        while proc.poll() is None:
+            now = time.monotonic()
+            if timeout is not None and (now - t0) > timeout:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            # google-colab-cli 0.8.1 forgets runtime.stop() on early websocket
+            # errors in exec_command(), leaving a non-daemon thread alive after
+            # printing the traceback. Reap it after 5s instead of hanging cron.
+            if fatal_seen_at and (now - fatal_seen_at[0]) > 5.0:
+                proc.kill()
+                proc.wait()
+                killed_hung = True
+                break
+            time.sleep(0.25)
+        # Wait for _reader to finish any in-flight REST `colab download` triggered
+        # by the final `COLAB_ARTIFACT_*` line right before `colab exec` exited.
+        t.join(timeout=660.0)
+        if hook_errors:
+            raise RuntimeError(f"artifact download failed: {hook_errors[0]}") from hook_errors[0]
+        rc = 1 if (killed_hung and proc.returncode == 0) else proc.returncode
+        completed = subprocess.CompletedProcess(
+            cmd, rc, stdout="\n".join(tail_lines), stderr=""
+        )
+        if check and completed.returncode != 0:
+            detail = "\n".join(tail_lines[-10:])
+            raise RuntimeError(
+                f"colab {' '.join(args[:2])} exited {completed.returncode}: {detail}"
+            )
+        return completed
+
     proc = subprocess.run(
         cmd,
         env=_colab_env(cc),
@@ -232,30 +304,38 @@ atexit.register(_atexit_cleanup)
 def _allocate_session(
     cc: dict, session_name: str, log: Callable[[str], None] = print
 ) -> str:
-    """Provision a Colab GPU VM, trying ``gpu`` then ``fallback_gpus``."""
-    candidates = [cc["gpu"]] + [
+    """Provision a Colab GPU VM, trying ``gpu`` (high-mem then standard) then ``fallback_gpus``."""
+    gpu_order = [cc["gpu"]] + [
         g for g in cc["fallback_gpus"] if g != cc["gpu"]
     ]
+    attempts: list[tuple[str, bool]] = []
+    for gpu in gpu_order:
+        if cc["high_mem"] and gpu not in ("L4", "G4", "H100"):
+            attempts.append((gpu, True))
+        # Standard (12.7 GiB RAM) T4 cannot hold LTX-2.3 22B + Gemma 3 12B in host RAM.
+        if gpu != "T4":
+            attempts.append((gpu, False))
+
     errors: list[str] = []
-    for gpu in candidates:
+    for gpu, hi in attempts:
         args = ["new", "-s", session_name, "--gpu", gpu]
-        # Per `colab new -h`, --high-mem is ignored/unsupported on single-shape L4.
-        if cc["high_mem"] and gpu not in ("L4",):
+        if hi:
             args.append("--high-mem")
-        log(f"  [colab] requesting {gpu} runtime ({session_name}) …")
+        shape = f"{gpu} (high-mem)" if hi else gpu
+        log(f"  [colab] requesting {shape} runtime ({session_name}) …")
         proc = _run_colab(cc, args, timeout=240, check=False)
         if proc.returncode == 0:
             _ACTIVE_SESSIONS.append((cc, session_name))
-            log(f"  [colab] allocated {gpu} runtime ({session_name})")
+            log(f"  [colab] allocated {shape} runtime ({session_name})")
             return gpu
         detail = (proc.stderr.strip() or proc.stdout.strip())[-300:]
-        errors.append(f"{gpu}: exit {proc.returncode} ({detail})")
-        log(f"  [colab] {gpu} unavailable: {detail}")
+        errors.append(f"{shape}: exit {proc.returncode} ({detail})")
+        log(f"  [colab] {shape} unavailable: {detail}")
     raise RuntimeError("no Colab GPU available — " + "; ".join(errors))
 
 
 def _atomic_download(cc: dict, session_name: str, remote_path: str, dest: Path) -> None:
-    """Download ``remote_path`` via ``colab download`` into ``dest`` atomically."""
+    """Download ``remote_path`` via REST ``colab download`` into ``dest`` atomically."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
     part.unlink(missing_ok=True)
@@ -274,132 +354,235 @@ def _atomic_download(cc: dict, session_name: str, remote_path: str, dest: Path) 
 
 
 # ---------------------------------------------------------------------------
-# Remote scripts executed inside the Colab VM
+# Unified single-exec remote pipeline script
 # ---------------------------------------------------------------------------
 
-_REMOTE_TTS_SCRIPT = r"""
+def _build_remote_batch_script() -> str:
+    """One self-contained Python script run in a single ``colab exec`` session.
+
+    Emits ``COLAB_ARTIFACT_TTS:<safe_id>`` and ``COLAB_ARTIFACT_CLIP:<safe_id>``
+    markers as each slide completes so the local orchestrator immediately pulls
+    artifacts over REST ``/api/contents/`` without disconnecting/reattaching the
+    Jupyter kernel WebSocket.
+    """
+    return f"""
 import gc
+import importlib.metadata as im
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 from pathlib import Path
+
+def _write_torch_constraints() -> Path:
+    lines = []
+    for pkg in ("torch", "torchaudio", "torchvision"):
+        try:
+            lines.append(f"{{pkg}}=={{im.version(pkg)}}")
+        except im.PackageNotFoundError:
+            pass
+    cpath = Path("/content/torch_constraints.txt")
+    cpath.write_text("\\n".join(lines) + "\\n")
+    return cpath
+
+def _ensure_venv(vdir: Path, pkgs: list[str], req_file: Path | None = None) -> Path:
+    py = vdir / "bin" / "python"
+    if py.exists():
+        return py
+    cpath = _write_torch_constraints()
+    uv = shutil.which("uv")
+    if uv:
+        subprocess.run([uv, "venv", "--system-site-packages", str(vdir)], check=True)
+    else:
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(vdir)],
+            check=True,
+        )
+    # Use `python3 -m pip --python <venv>/bin/python` rather than `uv pip install`:
+    # `pip --python` treats `--system-site-packages` (including Colab's preinstalled
+    # `+cuXXX` torch/torchaudio/torchvision wheels) as already satisfied without
+    # re-downloading 2.5 GB of PyTorch or failing PyPI local-version lookups.
+    cmd = [
+        sys.executable, "-m", "pip", "--python", str(py),
+        "install", "-q", "--no-input", "-c", str(cpath),
+    ]
+    if req_file:
+        cmd += ["-r", str(req_file)]
+    cmd += pkgs
+    stop_pip_hb = threading.Event()
+    t0_pip = time.time()
+    def _pip_hb():
+        while not stop_pip_hb.wait(20.0):
+            print(f"  [colab-venv] installing into {{vdir.name}} … {{int(time.time() - t0_pip)}}s", flush=True)
+    th_pip = threading.Thread(target=_pip_hb, daemon=True)
+    th_pip.start()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    finally:
+        stop_pip_hb.set()
+    if r.returncode != 0:
+        detail = ((r.stdout or "") + "\\n" + (r.stderr or "")).strip()[-1500:]
+        raise SystemExit(f"pip install into {{vdir}} failed (exit {{r.returncode}}):\\n{{detail}}")
+    return py
+
+def _gate_verdict(s: dict):
+    if "gape_rng" not in s:
+        return False, -1.0, -1.0, f"unscorable clip (faces={{s.get('faces', 0)}})"
+    travel = s["gape_rng"]
+    win_min = s.get("gape_win_min", -1.0)
+    if travel < 0.035:
+        return False, travel, win_min, f"DEAD MOUTH (travel {{travel:.3f}} < 0.035)"
+    if win_min < 0.02:
+        return False, travel, win_min, f"MID-CLIP FREEZE (window {{win_min:.3f}} < 0.020)"
+    return True, travel, win_min, ""
 
 WORK = Path("/content/work")
 if WORK.exists():
     shutil.rmtree(WORK)
 WORK.mkdir(parents=True)
 with tarfile.open("/content/bundle.tar.gz", "r:gz") as tf:
-    tf.extractall(WORK)
+    tf.extractall(WORK, filter="data")
 
 smi = subprocess.run(
     ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
     capture_output=True, text=True,
 )
 free_gb = shutil.disk_usage("/content").free / (1024 ** 3)
-print(f"  [colab-vm] GPU: {smi.stdout.strip() or 'unknown'} | free disk: {free_gb:.1f} GiB", flush=True)
-if free_gb < 52.0:
-    raise SystemExit(f"insufficient Colab disk ({free_gb:.1f} GiB < 52 GiB required)")
+ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024 ** 3)
+print(
+    f"  [colab-vm] GPU: {{smi.stdout.strip() or 'unknown'}} | "
+    f"RAM: {{ram_gb:.1f}} GiB | free disk: {{free_gb:.1f}} GiB",
+    flush=True,
+)
+
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+sys.path.insert(0, str(WORK))
 
 manifest = json.loads((WORK / "inputs" / "jobs.json").read_text())
-tts_jobs = [j for j in manifest["jobs"] if j["need_tts"]]
-if tts_jobs:
-    qvenv = Path("/content/qwen_venv")
-    if not qvenv.exists():
-        print("  [colab-tts] creating isolated Qwen3-TTS venv …", flush=True)
-        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(qvenv)], check=True)
-        subprocess.run(
-            [str(qvenv / "bin" / "pip"), "install", "-q",
-             "qwen-tts==0.1.1", "soundfile", "huggingface_hub[hf_transfer]"],
-            check=True,
-        )
-    os.environ["QWEN_TTS_PYTHON"] = str(qvenv / "bin" / "python")
-    os.environ["HF_HOME"] = "/content/qwen_hf_cache"
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    sys.path.insert(0, str(WORK))
-    from briefing.host_narration import synth_host_audio
+locked = manifest["locked"]
+qc_seeds = int(manifest["qc_seeds"])
+jobs = manifest["jobs"]
+if any(j["need_clip"] for j in jobs):
+    if free_gb < 52.0:
+        raise SystemExit(f"insufficient Colab disk ({{free_gb:.1f}} GiB < 52 GiB required)")
+    if ram_gb < 45.0:
+        raise SystemExit(f"insufficient Colab host RAM ({{ram_gb:.1f}} GiB < 45 GiB required for LTX-2.3 22B)")
+out_root = WORK / "out"
+out_root.mkdir(parents=True, exist_ok=True)
 
-    out_dir = WORK / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
+# --- Phase 1: Qwen3-TTS for uncached audio tracks ---
+tts_jobs = [j for j in jobs if j["need_tts"]]
+if tts_jobs:
+    if shutil.which("sox") is None:
+        subprocess.run(["apt-get", "update", "-qq"], check=False)
+        subprocess.run(["apt-get", "install", "-y", "-qq", "sox", "libsox-fmt-all"], check=False)
+    print("  [colab-tts] creating isolated Qwen3-TTS venv …", flush=True)
+    qpy = _ensure_venv(
+        Path("/content/qwen_venv"),
+        ["qwen-tts==0.1.1", "soundfile", "huggingface_hub[hf_transfer]"],
+    )
+    tts_env = {{
+        **os.environ,
+        "QWEN_TTS_PYTHON": str(qpy),
+        "HF_HOME": "/content/qwen_hf_cache",
+    }}
     host_json = WORK / "briefing" / "host_colab.json"
     for j in tts_jobs:
         sid = j["safe_id"]
-        wav = WORK / "inputs" / f"audio_{sid}.wav"
-        srt = WORK / "inputs" / f"audio_{sid}.srt"
-        print(f"  [colab-tts] synthesising {j['id']} ({j['lang']}) …", flush=True)
-        dur = synth_host_audio(j["line"], wav, srt, j["lang"], host_json=host_json)
-        shutil.copy2(wav, out_dir / wav.name)
-        shutil.copy2(srt, out_dir / srt.name)
-        print(f"  [colab-tts] {j['id']} -> {dur:.2f}s", flush=True)
+        wav = WORK / "inputs" / f"audio_{{sid}}.wav"
+        srt = WORK / "inputs" / f"audio_{{sid}}.srt"
+        print(f"  [colab-tts] synthesising {{j['id']}} ({{j['lang']}}) …", flush=True)
+        stop_tts_hb = threading.Event()
+        t0_tts = time.time()
+        def _tts_hb(s_id=j["id"], start_t=t0_tts, ev=stop_tts_hb):
+            while not ev.wait(20.0):
+                print(f"  [colab-tts] {{s_id}}: synthesising … {{int(time.time() - start_t)}}s", flush=True)
+        th_tts = threading.Thread(target=_tts_hb, daemon=True)
+        th_tts.start()
+        try:
+            dur_raw = subprocess.check_output(
+                [str(qpy), "-c",
+                 "import sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
+                 "from briefing.host_narration import synth_host_audio; "
+                 "print(synth_host_audio(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), "
+                 "sys.argv[4], host_json=Path(sys.argv[5])))",
+                 j["line"], str(wav), str(srt), j["lang"], str(host_json)],
+                env=tts_env,
+                text=True,
+            ).strip().splitlines()[-1]
+            dur = float(dur_raw)
+        finally:
+            stop_tts_hb.set()
+        shutil.copy2(wav, out_root / wav.name)
+        shutil.copy2(srt, out_root / srt.name)
+        print(f"  [colab-tts] {{j['id']}} -> {{dur:.2f}}s", flush=True)
+        print(f"COLAB_ARTIFACT_TTS:{{sid}}", flush=True)
 
     shutil.rmtree("/content/qwen_hf_cache", ignore_errors=True)
     gc.collect()
-"""
 
+# --- Phase 2: ComfyUI + verified public LTX-2.3 weights ---
+clip_jobs = [j for j in jobs if j["need_clip"]]
+if clip_jobs:
+    COMFY = Path("/content/ComfyUI")
+    if not COMFY.exists():
+        print("  [colab-comfy] cloning ComfyUI ({COMFYUI_COMMIT[:10]}) …", flush=True)
+        subprocess.run(["git", "clone", "--filter=blob:none", "-q", {COMFYUI_REPO!r}, str(COMFY)], check=True)
+        subprocess.run(["git", "-C", str(COMFY), "checkout", "-q", {COMFYUI_COMMIT!r}], check=True)
 
-def _build_remote_comfy_setup_script() -> str:
-    return f"""
-import os
-import shutil
-import subprocess
-import sys
-import threading
-import time
-from pathlib import Path
+    kj = COMFY / "custom_nodes" / "ComfyUI-KJNodes"
+    if not kj.exists():
+        print("  [colab-comfy] cloning ComfyUI-KJNodes ({KJNODES_COMMIT[:10]}) …", flush=True)
+        subprocess.run(["git", "clone", "--filter=blob:none", "-q", {KJNODES_REPO!r}, str(kj)], check=True)
+        subprocess.run(["git", "-C", str(kj), "checkout", "-q", {KJNODES_COMMIT!r}], check=True)
 
-COMFY = Path("/content/ComfyUI")
-if not COMFY.exists():
-    print("  [colab-comfy] cloning ComfyUI ({COMFYUI_COMMIT[:10]}) …", flush=True)
-    subprocess.run(["git", "clone", "--filter=blob:none", "-q", {COMFYUI_REPO!r}, str(COMFY)], check=True)
-    subprocess.run(["git", "-C", str(COMFY), "checkout", "-q", {COMFYUI_COMMIT!r}], check=True)
-
-kj = COMFY / "custom_nodes" / "ComfyUI-KJNodes"
-if not kj.exists():
-    print("  [colab-comfy] cloning ComfyUI-KJNodes ({KJNODES_COMMIT[:10]}) …", flush=True)
-    subprocess.run(["git", "clone", "--filter=blob:none", "-q", {KJNODES_REPO!r}, str(kj)], check=True)
-    subprocess.run(["git", "-C", str(kj), "checkout", "-q", {KJNODES_COMMIT!r}], check=True)
-
-cvenv = Path("/content/comfy_venv")
-if not cvenv.exists():
-    print("  [colab-comfy] installing ComfyUI runtime dependencies …", flush=True)
-    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(cvenv)], check=True)
     reqs = []
     for rf in (COMFY / "requirements.txt", kj / "requirements.txt"):
         for ln in rf.read_text().splitlines():
             s = ln.strip()
             if not s or s.startswith("#"):
                 continue
-            pkg = s.split("=")[0].split(">")[0].split("<")[0].split("~")[0].strip().lower()
-            if pkg in ("torch", "torchvision", "torchaudio"):
+            pkg = s.split(";")[0].split("=")[0].split(">")[0].split("<")[0].split("~")[0].strip().lower()
+            if pkg in ("torch", "torchvision", "torchaudio", "pyopengl", "comfy-angle", "mss"):
                 continue
             reqs.append(s)
     filtered = Path("/content/comfy_reqs.txt")
     filtered.write_text("\\n".join(reqs) + "\\n")
+
+    print("  [colab-comfy] installing ComfyUI runtime dependencies …", flush=True)
+    cpy = _ensure_venv(
+        Path("/content/comfy_venv"),
+        ["soundfile", "imageio", "imageio-ffmpeg", "huggingface_hub[hf_transfer]"],
+        req_file=filtered,
+    )
     subprocess.run(
-        [str(cvenv / "bin" / "pip"), "install", "-q", "-r", str(filtered),
-         "soundfile", "huggingface_hub[hf_transfer]"],
+        [str(cpy), "-c",
+         "import torch, torchaudio, cv2, imageio, imageio_ffmpeg, soundfile; "
+         "print('  [colab-comfy] runtime stack OK:', torch.__version__, torchaudio.__version__, 'cv2', cv2.__version__)"],
         check=True,
     )
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-WEIGHTS = {LTX_WEIGHTS!r}
+    WEIGHTS = {LTX_WEIGHTS!r}
+    stop_dl_hb = threading.Event()
+    def _dl_hb():
+        t0 = time.time()
+        while not stop_dl_hb.wait(20.0):
+            print(f"  [colab-weights] downloading checkpoints … {{int(time.time() - t0)}}s", flush=True)
 
-stop_hb = threading.Event()
-def _hb():
-    t0 = time.time()
-    while not stop_hb.wait(20.0):
-        print(f"  [colab-weights] downloading checkpoints … {{int(time.time() - t0)}}s", flush=True)
-
-hb_thread = threading.Thread(target=_hb, daemon=True)
-hb_thread.start()
-try:
-    dl_code = '''
+    th_dl = threading.Thread(target=_dl_hb, daemon=True)
+    th_dl.start()
+    try:
+        dl_code = '''
 import os, shutil
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 models_root = Path("/content/ComfyUI/models")
 weights = ''' + repr(WEIGHTS) + '''
@@ -416,136 +599,121 @@ for repo_id, hf_path, rel_dest, expected_bytes in weights:
     shutil.move(str(cached.resolve()), str(dest))
     shutil.rmtree("/content/hf_dl_cache", ignore_errors=True)
 '''
-    subprocess.run([str(cvenv / "bin" / "python"), "-u", "-c", dl_code], check=True)
-finally:
-    stop_hb.set()
-
-sys.path.insert(0, "/content/work")
-import json
-from briefing import h3 as H3
-cfg = json.loads(Path("/content/work/briefing/config.json").read_text())
-if not H3.ensure_server(cfg):
-    raise SystemExit("ComfyUI :8189 failed to start on Colab VM")
-print("  [colab-comfy] ComfyUI :8189 ready", flush=True)
-"""
-
-
-def _build_remote_render_one_script(safe_id: str) -> str:
-    return f"""
-import json
-import subprocess
-import sys
-import threading
-import time
-from pathlib import Path
-
-WORK = Path("/content/work")
-sys.path.insert(0, str(WORK))
-from briefing.ltx_story import guide_frames
-from briefing.h3_lipsync_score import score as lipsync_score
-
-def _gate_verdict(s: dict):
-    if "gape_rng" not in s:
-        return False, -1.0, -1.0, f"unscorable clip (faces={{s.get('faces', 0)}})"
-    travel = s["gape_rng"]
-    win_min = s.get("gape_win_min", -1.0)
-    if travel < 0.035:
-        return False, travel, win_min, f"DEAD MOUTH (travel {{travel:.3f}} < 0.035)"
-    if win_min < 0.02:
-        return False, travel, win_min, f"MID-CLIP FREEZE (window {{win_min:.3f}} < 0.020)"
-    return True, travel, win_min, ""
-
-manifest = json.loads((WORK / "inputs" / "jobs.json").read_text())
-locked = manifest["locked"]
-qc_seeds = int(manifest["qc_seeds"])
-job = next(j for j in manifest["jobs"] if j["safe_id"] == {safe_id!r})
-
-wav = WORK / "inputs" / f"audio_{{job['safe_id']}}.wav"
-kf = WORK / "inputs" / "day_keyframe.png"
-outdir = WORK / "out" / job["safe_id"]
-outdir.mkdir(parents=True, exist_ok=True)
-mp4 = outdir / "ltx_ia2v.mp4"
-
-cvenv_py = "/content/comfy_venv/bin/python"
-dur_out = subprocess.check_output(
-    [cvenv_py, "-c",
-     "import soundfile as sf, sys; x, sr = sf.read(sys.argv[1]); print(len(x)/sr)",
-     str(wav)],
-    text=True,
-).strip()
-secs = float(dur_out)
-guides_out = subprocess.check_output(
-    [cvenv_py, "-c",
-     "import sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
-     "from briefing.ltx_story import guide_frames; "
-     "print(','.join(str(f) for f in guide_frames(Path(sys.argv[1]))))",
-     str(wav)],
-    text=True,
-).strip()
-
-best_rank, best_travel, best_win, best_bytes, best_seed = (-1.0, -1.0), -1.0, -1.0, None, locked["seed"]
-seeds = [int(locked["seed"]) + i for i in range(qc_seeds)]
-
-for attempt, seed in enumerate(seeds):
-    mp4.unlink(missing_ok=True)
-    stop_hb = threading.Event()
-    t0 = time.time()
-    def _hb():
-        while not stop_hb.wait(20.0):
-            print(f"  [colab-ltx] {{job['id']}} (seed {{seed}}): sampling … {{int(time.time() - t0)}}s", flush=True)
-    th = threading.Thread(target=_hb, daemon=True)
-    th.start()
-    try:
-        r = subprocess.run(
-            [cvenv_py, "-u", "-m", "briefing.ltx_ia2v_probe",
-             "--image", str(kf), "--audio", str(wav),
-             "--seconds", f"{{secs:.2f}}",
-             "--width", str(locked["width"]), "--height", str(locked["height"]),
-             "--seed", str(seed),
-             "--img-strength", str(locked["img_strength"]),
-             "--id-lora", str(locked["id_lora"]),
-             "--img-compression", str(locked["img_compression"]),
-             "--nag-scale", str(locked["nag_scale"]),
-             "--guides", guides_out, "--guide-strength", str(locked["guide_strength"]),
-             "--omni-lora", str(locked.get("omni_lora", 0.0)),
-             "--prompt", job["prompt"], "--out", str(outdir)],
-            cwd=str(WORK), capture_output=True, text=True,
-        )
+        subprocess.run([str(cpy), "-u", "-c", dl_code], check=True)
     finally:
-        stop_hb.set()
-    if r.returncode != 0 or not mp4.exists():
-        tail = (r.stdout.strip() or r.stderr.strip())[-400:]
-        raise SystemExit(f"ltx_ia2v_probe failed for {{job['id']}} (exit {{r.returncode}}): {{tail}}")
+        stop_dl_hb.set()
 
-    sc_raw = subprocess.check_output(
-        [cvenv_py, "-c",
-         "import json, sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
-         "from briefing.h3_lipsync_score import score; "
-         "print(json.dumps(score(Path(sys.argv[1]), Path(sys.argv[2]))))",
-         str(mp4), str(wav)],
-        text=True,
-    ).strip().splitlines()[-1]
-    ok, travel, win_min, why = _gate_verdict(json.loads(sc_raw))
-    if ok:
-        (outdir / "qc.json").write_text(json.dumps({{
-            "ok": True, "travel": travel, "win_min": win_min,
-            "seed": seed, "best_effort": False,
-        }}))
-        print(f"  [colab-ltx] {{job['id']}}: QC ok (seed={{seed}}, travel={{travel:.3f}}, win={{win_min:.3f}})", flush=True)
-        sys.exit(0)
-    rank = (win_min, travel)
-    if rank > best_rank:
-        best_rank, best_travel, best_win, best_seed = rank, travel, win_min, seed
-        best_bytes = mp4.read_bytes()
-    print(f"  [colab-ltx] {{job['id']}}: {{why}} (seed={{seed}})", flush=True)
+    from briefing import h3 as H3
+    cfg = json.loads((WORK / "briefing" / "config.json").read_text())
+    stop_srv_hb = threading.Event()
+    def _srv_hb():
+        t0 = time.time()
+        while not stop_srv_hb.wait(20.0):
+            print(f"  [colab-comfy] waiting for ComfyUI :8189 … {{int(time.time() - t0)}}s", flush=True)
+    th_srv = threading.Thread(target=_srv_hb, daemon=True)
+    th_srv.start()
+    try:
+        srv_ok = H3.ensure_server(cfg)
+    finally:
+        stop_srv_hb.set()
+    if not srv_ok:
+        raise SystemExit("ComfyUI :8189 failed to start on Colab VM")
+    print("  [colab-comfy] ComfyUI :8189 ready", flush=True)
 
-if best_bytes is not None:
-    mp4.write_bytes(best_bytes)
-(outdir / "qc.json").write_text(json.dumps({{
-    "ok": False, "travel": best_travel, "win_min": best_win,
-    "seed": best_seed, "best_effort": True,
-}}))
-print(f"  [colab-ltx] WARNING: {{job['id']}} shipped best-effort seed={{best_seed}} (travel={{best_travel:.3f}})", flush=True)
+    # --- Phase 3: Render each clip + YuNet lip-sync QC + emit artifact signal ---
+    kf = WORK / "inputs" / "day_keyframe.png"
+    cvenv_py = str(cpy)
+    for idx, job in enumerate(clip_jobs, 1):
+        sid = job["safe_id"]
+        print(f"  [colab-ltx] clip {{idx}}/{{len(clip_jobs)}}: {{job['id']}} ({{job['lang']}}) …", flush=True)
+        wav = WORK / "inputs" / f"audio_{{sid}}.wav"
+        outdir = out_root / sid
+        outdir.mkdir(parents=True, exist_ok=True)
+        mp4 = outdir / "ltx_ia2v.mp4"
+
+        secs = float(subprocess.check_output(
+            [cvenv_py, "-c",
+             "import soundfile as sf, sys; x, sr = sf.read(sys.argv[1]); print(len(x)/sr)",
+             str(wav)],
+            text=True,
+        ).strip())
+        guides_out = subprocess.check_output(
+            [cvenv_py, "-c",
+             "import sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
+             "from briefing.ltx_story import guide_frames; "
+             "print(','.join(str(f) for f in guide_frames(Path(sys.argv[1]))))",
+             str(wav)],
+            text=True,
+        ).strip()
+
+        best_rank, best_travel, best_win, best_bytes, best_seed = (-1.0, -1.0), -1.0, -1.0, None, locked["seed"]
+        seeds = [int(locked["seed"]) + i for i in range(qc_seeds)]
+        passed = False
+
+        for seed in seeds:
+            mp4.unlink(missing_ok=True)
+            stop_hb = threading.Event()
+            t0 = time.time()
+            def _hb(s_id=job["id"], s_val=seed, start_t=t0, ev=stop_hb):
+                while not ev.wait(20.0):
+                    print(f"  [colab-ltx] {{s_id}} (seed {{s_val}}): sampling … {{int(time.time() - start_t)}}s", flush=True)
+            th = threading.Thread(target=_hb, daemon=True)
+            th.start()
+            try:
+                r = subprocess.run(
+                    [cvenv_py, "-u", "-m", "briefing.ltx_ia2v_probe",
+                     "--image", str(kf), "--audio", str(wav),
+                     "--seconds", f"{{secs:.2f}}",
+                     "--width", str(locked["width"]), "--height", str(locked["height"]),
+                     "--seed", str(seed),
+                     "--img-strength", str(locked["img_strength"]),
+                     "--id-lora", str(locked["id_lora"]),
+                     "--img-compression", str(locked["img_compression"]),
+                     "--nag-scale", str(locked["nag_scale"]),
+                     "--guides", guides_out, "--guide-strength", str(locked["guide_strength"]),
+                     "--omni-lora", str(locked.get("omni_lora", 0.0)),
+                     "--prompt", job["prompt"], "--out", str(outdir)],
+                    cwd=str(WORK), capture_output=True, text=True,
+                )
+            finally:
+                stop_hb.set()
+            if r.returncode != 0 or not mp4.exists():
+                tail = (r.stdout.strip() or r.stderr.strip())[-400:]
+                raise SystemExit(f"ltx_ia2v_probe failed for {{job['id']}} (exit {{r.returncode}}): {{tail}}")
+
+            sc_raw = subprocess.check_output(
+                [cvenv_py, "-c",
+                 "import json, sys; sys.path.insert(0, '/content/work'); from pathlib import Path; "
+                 "from briefing.h3_lipsync_score import score; "
+                 "print(json.dumps(score(Path(sys.argv[1]), Path(sys.argv[2]))))",
+                 str(mp4), str(wav)],
+                text=True,
+            ).strip().splitlines()[-1]
+            ok, travel, win_min, why = _gate_verdict(json.loads(sc_raw))
+            if ok:
+                (outdir / "qc.json").write_text(json.dumps({{
+                    "ok": True, "travel": travel, "win_min": win_min,
+                    "seed": seed, "best_effort": False,
+                }}))
+                print(f"  [colab-ltx] {{job['id']}}: QC ok (seed={{seed}}, travel={{travel:.3f}}, win={{win_min:.3f}})", flush=True)
+                passed = True
+                break
+            rank = (win_min, travel)
+            if rank > best_rank:
+                best_rank, best_travel, best_win, best_seed = rank, travel, win_min, seed
+                best_bytes = mp4.read_bytes()
+            print(f"  [colab-ltx] {{job['id']}}: {{why}} (seed={{seed}})", flush=True)
+
+        if not passed:
+            if best_bytes is not None:
+                mp4.write_bytes(best_bytes)
+            (outdir / "qc.json").write_text(json.dumps({{
+                "ok": False, "travel": best_travel, "win_min": best_win,
+                "seed": best_seed, "best_effort": True,
+            }}))
+            print(f"  [colab-ltx] WARNING: {{job['id']}} shipped best-effort seed={{best_seed}} (travel={{best_travel:.3f}})", flush=True)
+
+        print(f"COLAB_ARTIFACT_CLIP:{{sid}}", flush=True)
 """
 
 
@@ -569,11 +737,7 @@ def prewarm_host_clips(
     resume: bool = True,
     log: Callable[[str], None] = print,
 ) -> bool:
-    """Batch-render uncached host WAVs + raw LTX-2.3 clips on Google Colab.
-
-    Returns ``True`` if Colab handled all requested items (or nothing was
-    needed), ``False`` if it degraded to local fallback for any remaining items.
-    """
+    """Batch-render uncached host WAVs + raw LTX-2.3 clips on Google Colab."""
     from . import host_briefing as HB
 
     cc = ccfg(cfg)
@@ -583,7 +747,6 @@ def prewarm_host_clips(
         log("  [colab] audio_mode != 'pinned' — skipping Colab offload")
         return False
 
-    # Collect ordered slide tasks matching generate.py's exact naming & keys.
     slide_syms = [sc["symbol"] for sc in scenes]
     if desk_dg:
         slide_syms.append("DESK")
@@ -607,7 +770,6 @@ def prewarm_host_clips(
             )
 
             outdir = tmp / f"host_{safe_id}"
-            # Always compose/cache prompt locally so Ollama cloud keys stay local.
             prompt = HB.prepare_clip_prompt(beat, outdir, cfg, lang=lang, host=hostj)
 
             mp4 = outdir / "ltx_ia2v.mp4"
@@ -665,6 +827,7 @@ def prewarm_host_clips(
             return False
         raise SystemExit(f"  [colab] {msg}")
 
+    by_sid = {j["safe_id"]: j for j in jobs}
     session_name = f"alpaca-briefing-{os.getpid()}-{int(time.time()) % 100000}"
     allocated = False
     try:
@@ -691,7 +854,6 @@ def prewarm_host_clips(
                 bdir / "assets" / "models" / "yunet.onnx",
             )
 
-            # Minimal remote config pointing only at the Colab VM's ComfyUI.
             (bdir / "config.json").write_text(
                 json.dumps(
                     {
@@ -785,85 +947,38 @@ def prewarm_host_clips(
                 timeout=300,
             )
 
-            # Phase 1: unpack + synthesise any uncached Qwen3-TTS audio tracks.
-            tts_script = stage / "remote_tts.py"
-            tts_script.write_text(_REMOTE_TTS_SCRIPT)
-            _run_colab(
-                cc,
-                ["exec", "-s", session_name, "--timeout", "0", "-f", str(tts_script)],
-                timeout=cc["exec_timeout_s"],
-                stream=True,
-            )
-            for j in jobs:
-                if j["need_tts"]:
+            def _handle_artifact_line(marker: str) -> None:
+                if marker.startswith("COLAB_ARTIFACT_TTS:"):
+                    sid = marker.split(":", 1)[1].strip()
+                    j = by_sid[sid]
                     _atomic_download(
                         cc,
                         session_name,
-                        f"/content/work/out/audio_{j['safe_id']}.wav",
+                        f"/content/work/out/audio_{sid}.wav",
                         j["wav"],
                     )
                     _atomic_download(
                         cc,
                         session_name,
-                        f"/content/work/out/audio_{j['safe_id']}.srt",
+                        f"/content/work/out/audio_{sid}.srt",
                         j["srt"],
                     )
                     HB.cache_write(j["tmeta"], j["tkey"], via="colab")
-
-            # Phase 2: bootstrap ComfyUI + pull verified public LTX-2.3 weights.
-            clip_jobs = [j for j in jobs if j["need_clip"]]
-            if clip_jobs:
-                setup_script = stage / "remote_comfy_setup.py"
-                setup_script.write_text(_build_remote_comfy_setup_script())
-                _run_colab(
-                    cc,
-                    [
-                        "exec",
-                        "-s",
-                        session_name,
-                        "--timeout",
-                        "0",
-                        "-f",
-                        str(setup_script),
-                    ],
-                    timeout=cc["exec_timeout_s"],
-                    stream=True,
-                )
-
-                # Phase 3: render one clip at a time & persist immediately so
-                # partial progress survives any late preemption.
-                for idx, j in enumerate(clip_jobs, 1):
-                    log(
-                        f"  [colab] rendering clip {idx}/{len(clip_jobs)}: "
-                        f"{j['id']} ({j['lang']}) …"
-                    )
-                    one_script = stage / f"remote_render_{j['safe_id']}.py"
-                    one_script.write_text(_build_remote_render_one_script(j["safe_id"]))
-                    _run_colab(
-                        cc,
-                        [
-                            "exec",
-                            "-s",
-                            session_name,
-                            "--timeout",
-                            "0",
-                            "-f",
-                            str(one_script),
-                        ],
-                        timeout=cc["exec_timeout_s"],
-                        stream=True,
-                    )
-                    qc_local = stage / f"qc_{j['safe_id']}.json"
+                    log(f"  [colab] cached TTS audio_{sid}.wav")
+                elif marker.startswith("COLAB_ARTIFACT_CLIP:"):
+                    sid = marker.split(":", 1)[1].strip()
+                    j = by_sid[sid]
+                    qc_local = stage / f"qc_{sid}.json"
                     _atomic_download(
                         cc,
                         session_name,
-                        f"/content/work/out/{j['safe_id']}/qc.json",
+                        f"/content/work/out/{sid}/qc.json",
                         qc_local,
                     )
                     _atomic_download(
                         cc,
                         session_name,
-                        f"/content/work/out/{j['safe_id']}/ltx_ia2v.mp4",
+                        f"/content/work/out/{sid}/ltx_ia2v.mp4",
                         j["mp4"],
                     )
                     qc = json.loads(qc_local.read_text())
@@ -884,10 +999,38 @@ def prewarm_host_clips(
                         extra["best_effort"] = True
                     HB.cache_write(j["cmeta"], ckey, **extra)
                     log(
-                        f"  [colab] cached {j['safe_id']}: "
+                        f"  [colab] cached {sid}: "
                         f"{j['mp4'].stat().st_size / 1e6:.2f} MB "
                         f"(seed={extra['seed']}, travel={extra['travel']:.3f})"
                     )
+
+            batch_script = stage / "remote_batch.py"
+            batch_script.write_text(_build_remote_batch_script())
+            _run_colab(
+                cc,
+                [
+                    "exec",
+                    "-s",
+                    session_name,
+                    "--timeout",
+                    "600",
+                    "-f",
+                    str(batch_script),
+                ],
+                timeout=cc["exec_timeout_s"],
+                stream=True,
+                on_line=_handle_artifact_line,
+            )
+
+        # Verify every requested clip actually landed on disk.
+        missing = [
+            j["safe_id"]
+            for j in jobs
+            if (j["need_tts"] and not j["wav"].is_file())
+            or (j["need_clip"] and not j["mp4"].is_file())
+        ]
+        if missing:
+            raise RuntimeError(f"missing expected Colab outputs: {missing}")
         return True
     except Exception as exc:  # noqa: BLE001
         if cc["fallback_local"]:
@@ -919,8 +1062,6 @@ def _load_colab_oauth_client_config(cc: dict) -> dict:
             return json.loads(cfg_res.read_text())
     except Exception:  # noqa: BLE001
         pass
-    # Do NOT .resolve() cli_python before walking up: venv/bin/python is a
-    # symlink to the base interpreter (/home/.../anaconda3/bin/python3).
     venv_root = cc["cli_python"].expanduser().parent.parent
     site_root = venv_root / "lib"
     for p in site_root.glob("python*/site-packages/colab_cli/oauth_config.json"):
@@ -937,8 +1078,6 @@ def _cmd_auth(cc: dict, *, print_url: bool = False, code: str | None = None) -> 
     try:
         from google_auth_oauthlib.flow import InstalledAppFlow
     except ImportError:
-        # Re-exec transparently under colab-cli's venv where google-auth-oauthlib lives.
-        # Compare sys.prefix (not sys.executable.resolve(), which follows the venv symlink).
         if cc["cli_python"].is_file() and Path(sys.prefix).resolve() != venv_root.resolve():
             cmd = [str(cc["cli_python"]), str(Path(__file__).resolve()), "auth"]
             if print_url:

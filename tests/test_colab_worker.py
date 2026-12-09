@@ -169,7 +169,9 @@ def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
         host_tag = "host2.json:Test Host"
         recorded: list[list[str]] = []
 
-        def fake_run_colab(cc, args, *, timeout=300, stream=False, check=True):
+        def fake_run_colab(
+            cc, args, *, timeout=300, stream=False, check=True, on_line=None
+        ):
             recorded.append(list(args))
             sub = args[0]
             if sub == "new":
@@ -196,10 +198,12 @@ def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
                     local.write_bytes(b"fake-mp4-bytes-overview")
                 return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
             if sub == "exec":
-                script_name = Path(args[-1]).name
-                if "MSFT" in script_name:
-                    raise RuntimeError("VM preempted during MSFT")
-                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+                assert stream is True
+                assert on_line is not None
+                on_line("COLAB_ARTIFACT_TTS:OVERVIEW")
+                on_line("COLAB_ARTIFACT_TTS:MSFT")
+                on_line("COLAB_ARTIFACT_CLIP:OVERVIEW")
+                raise RuntimeError("VM preempted during MSFT")
             if sub == "stop":
                 return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
             raise AssertionError(f"unexpected subcommand {args}")
@@ -223,11 +227,12 @@ def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
         # Degrades cleanly to local fallback for MSFT after preemption
         assert ok is False
 
-        # 1. Tried A100 (with --high-mem), fell back to L4 (without --high-mem)
+        # 1. Tried A100 (with --high-mem), then A100 (standard), then fell back to L4 (without --high-mem)
         new_calls = [c for c in recorded if c[0] == "new"]
-        assert len(new_calls) == 2
+        assert len(new_calls) == 3
         assert "--high-mem" in new_calls[0] and "A100" in new_calls[0]
-        assert "--high-mem" not in new_calls[1] and "L4" in new_calls[1]
+        assert "--high-mem" not in new_calls[1] and "A100" in new_calls[1]
+        assert "--high-mem" not in new_calls[2] and "L4" in new_calls[2]
 
         # 2. Guaranteed teardown: `stop -s <session>` ran in finally!
         stop_calls = [c for c in recorded if c[0] == "stop"]
@@ -346,4 +351,82 @@ def test_load_oauth_client_config_handles_symlinked_venv_python(tmp_path, monkey
 
     cfg = CW._load_colab_oauth_client_config({"cli_python": venv_py})
     assert cfg["installed"]["client_id"] == "symlink-ok"
+
+
+def test_run_colab_stream_waits_for_final_artifact_hook(tmp_path):
+    """Regression test: when `colab exec` prints the final COLAB_ARTIFACT_CLIP:<id>
+    and immediately exits, `_run_colab` must wait for `on_line` to finish before
+    returning (so TemporaryDirectory cleanup and `colab stop` don't race the download).
+    """
+    import sys
+    import time
+
+    cli = tmp_path / "fake_colab.py"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "print('  [colab-ltx] rendering ...', flush=True)\n"
+        "print('COLAB_ARTIFACT_CLIP:FINAL', flush=True)\n"
+    )
+    cli.chmod(0o755)
+
+    cc = CW.ccfg(
+        {
+            "colab": {
+                "cli": str(cli),
+                "adc_file": str(tmp_path / "adc.json"),
+                "state_file": str(tmp_path / "sessions.json"),
+            }
+        }
+    )
+    events: list[str] = []
+
+    def slow_download_hook(marker: str) -> None:
+        time.sleep(0.35)
+        events.append(marker)
+
+    res = CW._run_colab(
+        cc, ["exec", "-s", "s1"], timeout=10, stream=True, on_line=slow_download_hook
+    )
+    assert res.returncode == 0
+    assert events == ["COLAB_ARTIFACT_CLIP:FINAL"]
+
+
+def test_remote_batch_script_compiles_cleanly():
+    src = CW._build_remote_batch_script()
+    compile(src, "remote_batch.py", "exec")
+    assert "COLAB_ARTIFACT_TTS:" in src
+    assert "COLAB_ARTIFACT_CLIP:" in src
+    assert "ram_gb < 45.0" in src
+
+
+def test_allocate_session_skips_low_ram_standard_t4(tmp_path, monkeypatch):
+    cc = CW.ccfg(
+        {
+            "colab": {
+                "gpu": "G4",
+                "fallback_gpus": ["T4"],
+                "high_mem": True,
+                "adc_file": str(tmp_path / "adc.json"),
+                "state_file": str(tmp_path / "sessions.json"),
+            }
+        }
+    )
+    tried: list[list[str]] = []
+
+    def fake_run(_cc, args, **_kw):
+        tried.append(list(args))
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="503 unavailable")
+
+    monkeypatch.setattr(CW, "_run_colab", fake_run)
+    try:
+        CW._allocate_session(cc, "s-test", log=lambda _m: None)
+    except RuntimeError:
+        pass
+    # G4 is single-shape (no --high-mem); T4 only tries --high-mem (never 12.7 GiB standard T4).
+    assert len(tried) == 2
+    assert "--gpu" in tried[0] and "G4" in tried[0] and "--high-mem" not in tried[0]
+    assert "--gpu" in tried[1] and "T4" in tried[1] and "--high-mem" in tried[1]
+
+
+
 

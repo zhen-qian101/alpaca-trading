@@ -26,8 +26,6 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import generate as G
-
 _SRV: subprocess.Popen | None = None
 
 
@@ -132,14 +130,21 @@ def ensure_server(cfg: dict, log=print) -> bool:
     flags = ["--use-sage-attention"] if sage_ok else []
     log(f"  [h3] starting ComfyUI worktree on :{h['port']} "
         f"({'sage attention' if sage_ok else 'PLAIN sdpa — sageattention not importable'}) …")
+    log_path = d / "h3_server.log"
     _SRV = subprocess.Popen(
         [h["python"], "main.py", "--listen", h["host"], "--port", str(h["port"]),
          "--disable-auto-launch"] + flags,
-        cwd=d, stdout=open(d / "h3_server.log", "w"), stderr=subprocess.STDOUT)
+        cwd=d, stdin=subprocess.DEVNULL,
+        stdout=open(log_path, "w"), stderr=subprocess.STDOUT,
+        start_new_session=True)
     deadline = time.time() + float(h["start_timeout_s"])
     while time.time() < deadline:
         if _up(cfg):
             return True
+        if _SRV.poll() is not None:
+            tail = log_path.read_text(errors="replace")[-1200:] if log_path.exists() else ""
+            log(f"  [h3] server exited early (code {_SRV.returncode}):\n{tail}")
+            return False
         time.sleep(2)
     log("  [h3] server did not come up")
     return False
@@ -314,12 +319,20 @@ def _queue_and_wait(cfg: dict, graph: dict, prefix: str, dest: Path, log=print) 
         log(f"  [h3] queue failed ({type(exc).__name__}: {exc})")
         return False
     deadline = time.time() + float(h["gen_timeout_s"])
+    err_streak = 0
     while time.time() < deadline:
         time.sleep(10)
         try:
             hist = json.load(urllib.request.urlopen(
                 f"{_base(cfg)}/history/{pid}", timeout=30))
-        except OSError:
+            err_streak = 0
+        except OSError as exc:
+            err_streak += 1
+            if err_streak >= 3 and not _up(cfg):
+                log_path = Path(h["dir"]) / "h3_server.log"
+                tail = log_path.read_text(errors="replace")[-800:] if log_path.exists() else ""
+                log(f"  [h3] server died during generation ({type(exc).__name__}):\n{tail}")
+                return False
             continue
         st = hist.get(pid, {}).get("status", {})
         if st.get("completed"):
@@ -348,6 +361,8 @@ def split_beats(cfg: dict, clip: Path, durations: list[float],
     remainder and _beat_clip's -t/tpad handles the trim exactly as it does for
     Wan raws."""
     h = hcfg(cfg)
+    from . import generate as G
+
     t = 0.0
     for i, (dur, raw) in enumerate(zip(durations, raw_paths)):
         last = i == len(durations) - 1
@@ -379,6 +394,8 @@ def identity_ref(sym: str, tmp: Path) -> Path | None:
     """The cast sprite composited onto cream paper — <Picture 1> in every clip.
     Raw sprite alpha would decode as a black slab inside LoadImage."""
     from PIL import Image
+
+    from . import generate as G
 
     src = G.ROOT / "briefing" / "assets" / "characters" / f"{G._safe(sym)}.png"
     if not src.exists():
