@@ -790,3 +790,113 @@ def test_run_colab_stream_dispatches_all_colab_protocol_markers(tmp_path):
         'COLAB_YOUTUBE_VERIFIED:{"ok":true}',
     ]
 
+
+def test_ltx_ia2v_probe_uses_tiled_vae_decode_for_30s_clips():
+    """Prevent L4 (23 GB VRAM) OOM on 30s (721-frame) 1280x704 VideoVAE decode."""
+    import inspect
+    from briefing import ltx_ia2v_probe as LP
+
+    kw = dict(
+        img="kf.png",
+        aud="a.wav",
+        prompt="test",
+        width=1280,
+        height=704,
+        length=721,
+        seed=4242,
+        prefix="test",
+        fps=24,
+        seconds=30.0,
+        id_lora=0.85,
+        distill=0.5,
+        img_strength=0.7,
+    )
+    if "two_stage" in inspect.signature(LP.build).parameters:
+        kw["two_stage"] = True
+    g = LP.build(**kw)
+    assert g["vdec"]["class_type"] == "VAEDecodeTiled"
+    assert g["vdec"]["inputs"]["temporal_size"] == 64
+    assert g["vdec"]["inputs"]["tile_size"] == 512
+
+
+def test_prewarm_retries_transient_exec_websocket_drop_on_same_vm(tmp_path, monkeypatch):
+    """Initial google-colab-cli `Connection was lost.` on `colab exec` reconnects to
+    the same healthy session instead of tearing down the VM and burning max_sessions."""
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        cfg["colab"]["local_gpu"] = False
+        cfg["colab"]["fallback_local"] = False
+        CW._write_private_json(
+            adc,
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            },
+        )
+        monkeypatch.setattr(CW.time, "sleep", lambda _s: None)
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beat = {"slide": "OVERVIEW", "line": "Slide one.", "mood": "calm"}
+        new_calls: list[list[str]] = []
+        exec_calls = 0
+
+        def fake_run_colab(
+            cc, args, *, timeout=300, stream=False, check=True, on_line=None
+        ):
+            nonlocal exec_calls
+            sub = args[0]
+            if sub == "new":
+                new_calls.append(list(args))
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "upload":
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "download":
+                remote, local = args[3], Path(args[4])
+                if remote.endswith(".wav"):
+                    local.write_bytes(b"wav")
+                elif remote.endswith(".srt"):
+                    local.write_text("1\n00:00:00,000 --> 00:00:01,000\nLine.\n")
+                elif remote.endswith("qc.json"):
+                    local.write_text(
+                        json.dumps({"ok": True, "travel": 0.06, "win_min": 0.04, "seed": 4242})
+                    )
+                elif remote.endswith(".mp4"):
+                    local.write_bytes(b"mp4")
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "exec":
+                exec_calls += 1
+                if exec_calls == 1:
+                    raise RuntimeError("colab exec -s exited -9: RuntimeError: Connection was lost.")
+                assert on_line is not None
+                on_line("COLAB_ARTIFACT_TTS:OVERVIEW")
+                on_line("COLAB_ARTIFACT_CLIP:OVERVIEW")
+                on_line("COLAB_ARTIFACT_UPSCALE:OVERVIEW")
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+            if sub == "stop":
+                return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
+            raise AssertionError(args)
+
+        monkeypatch.setattr(CW, "_run_colab", fake_run_colab)
+        ok = CW.prewarm_host_clips(
+            scenes=[{"symbol": "OVERVIEW"}],
+            decks={"en": {"OVERVIEW": beat}},
+            langs=["en"],
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag="host2.json:Test Host",
+            safe_fn=lambda s: s,
+            resume=True,
+        )
+        assert ok is True
+        assert exec_calls == 2
+        assert len(new_calls) == 1  # Reused the exact same Colab VM!
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+

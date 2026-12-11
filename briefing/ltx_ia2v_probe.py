@@ -179,7 +179,10 @@ def build(img: str, aud: str, prompt: str, width: int, height: int, length: int,
               "noise": ["n", 0], "guider": ["gd", 0], "sampler": ["ks", 0],
               "sigmas": ["sig", 0], "latent_image": ["cat", 0]}},
         "sep": {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["s", 0]}},
-        "vdec": {"class_type": "VAEDecode", "inputs": {"samples": ["dec_src", 0], "vae": ["ckpt", 2]}},
+        "vdec": {"class_type": "VAEDecodeTiled", "inputs": {
+                 "samples": ["dec_src", 0], "vae": ["ckpt", 2],
+                 "tile_size": 512, "overlap": 64,
+                 "temporal_size": 64, "temporal_overlap": 8}},
         "adec": {"class_type": "LTXVAudioVAEDecode", "inputs": {
                  "samples": ["adec_src", 1], "audio_vae": ["avae", 0]}},
         "vid": {"class_type": "CreateVideo", "inputs": {

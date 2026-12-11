@@ -532,7 +532,7 @@ def ccfg(cfg: dict | None = None) -> dict:
         ],
         "high_mem": bool(raw.get("high_mem", True)),
         "fallback_local": fallback_local,
-        "exec_timeout_s": int(raw.get("exec_timeout_s", 10800)),
+        "exec_timeout_s": int(raw.get("exec_timeout_s", 14400)),
     }
 
 
@@ -1109,6 +1109,18 @@ for repo_id, hf_path, rel_dest, expected_bytes in weights:
             print(f"  [colab-ltx] WARNING: {{job['id']}} shipped best-effort seed={{best_seed}} (travel={{best_travel:.3f}})", flush=True)
 
         print(f"COLAB_ARTIFACT_CLIP:{{sid}}", flush=True)
+        try:
+            import urllib.request as _ufree
+            _ufree.urlopen(
+                _ufree.Request(
+                    "http://127.0.0.1:8189/free",
+                    data=b'{{"unload_models":false,"free_memory":true}}',
+                    headers={{"Content-Type": "application/json"}},
+                ),
+                timeout=10,
+            ).read()
+        except Exception:
+            pass
 
 # --- Phase 4: RealESRGAN x2 GPU supersampling to host_pip canvas ---
 upscale_jobs = [j for j in jobs if j.get("need_upscale")]
@@ -1404,9 +1416,9 @@ def prewarm_host_clips(
             return False
         raise SystemExit(f"  [colab] {msg}")
 
-    # When the local GPU is retired (`fallback_local=False`), allow one automatic
-    # fresh-VM resume pass if a Colab session is preempted partway through a batch.
-    max_sessions = 1 if cc["fallback_local"] else 2
+    # When the local GPU is retired (`fallback_local=False`), allow up to two
+    # fresh-VM resume passes if a Colab session is preempted partway through a batch.
+    max_sessions = 1 if cc["fallback_local"] else 3
     last_exc: Exception | None = None
     for attempt in range(1, max_sessions + 1):
         if attempt > 1:
@@ -1713,21 +1725,40 @@ def prewarm_host_clips(
 
                 batch_script = stage / "remote_batch.py"
                 batch_script.write_text(_build_remote_batch_script())
-                _run_colab(
-                    cc,
-                    [
-                        "exec",
-                        "-s",
-                        session_name,
-                        "--timeout",
-                        "600",
-                        "-f",
-                        str(batch_script),
-                    ],
-                    timeout=cc["exec_timeout_s"],
-                    stream=True,
-                    on_line=_handle_artifact_line,
-                )
+                for exec_try in range(1, 4):
+                    t_exec0 = time.monotonic()
+                    try:
+                        _run_colab(
+                            cc,
+                            [
+                                "exec",
+                                "-s",
+                                session_name,
+                                "--timeout",
+                                "600",
+                                "-f",
+                                str(batch_script),
+                            ],
+                            timeout=cc["exec_timeout_s"],
+                            stream=True,
+                            on_line=_handle_artifact_line,
+                        )
+                        break
+                    except Exception as exc_exec:  # noqa: BLE001
+                        transient_ws = (
+                            (time.monotonic() - t_exec0) < 45.0
+                            and (
+                                "Connection was lost." in str(exc_exec)
+                                or "Timeout waiting for" in str(exc_exec)
+                            )
+                        )
+                        if not transient_ws or exec_try >= 3:
+                            raise
+                        log(
+                            f"  [colab] transient exec WebSocket drop on {session_name} "
+                            f"(try {exec_try}/3) — reconnecting in 5s …"
+                        )
+                        time.sleep(5.0)
 
             if full_assemble and assembly_spec is not None:
                 final_dest = assembly_spec["final_mp4"]
