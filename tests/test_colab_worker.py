@@ -1039,6 +1039,61 @@ def test_allocate_session_retries_a100_multiple_rounds_and_falls_back_local(
         clone_abs.unlink(missing_ok=True)
 
 
+def test_allocate_session_falls_back_from_a100_to_h100_without_high_mem(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("BRIEFING_COLAB_GPU", raising=False)
+    monkeypatch.setattr(CW, "_ACTIVE_SESSIONS", [])
+    cc = CW.ccfg(
+        {
+            "colab": {
+                "gpu": "A100",
+                "fallback_gpus": ["H100"],
+                "high_mem": True,
+                "alloc_retries": 2,
+                "alloc_retry_delay_s": 0,
+                "adc_file": str(tmp_path / "adc.json"),
+                "state_file": str(tmp_path / "sessions.json"),
+            }
+        }
+    )
+    tried: list[list[str]] = []
+    logs: list[str] = []
+
+    def fake_run(_cc, args, **_kw):
+        tried.append(list(args))
+        # Fail all of Round 1 (A100 --high-mem, A100, H100) and Round 2's A100
+        # attempts, then succeed on Round 2's H100 fallback.
+        if len(tried) < 6:
+            return subprocess.CompletedProcess(
+                args,
+                1,
+                stdout="",
+                stderr="capacity for this runtime may be temporarily unavailable",
+            )
+        return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(CW, "_run_colab", fake_run)
+    gpu = CW._allocate_session(cc, "s-h100", log=logs.append)
+    assert gpu == "H100"
+    assert len(tried) == 6
+    for round_start in (0, 3):
+        assert tried[round_start] == [
+            "new",
+            "-s",
+            "s-h100",
+            "--gpu",
+            "A100",
+            "--high-mem",
+        ]
+        assert tried[round_start + 1] == ["new", "-s", "s-h100", "--gpu", "A100"]
+        assert tried[round_start + 2] == ["new", "-s", "s-h100", "--gpu", "H100"]
+    assert all("L4" not in call for call in tried)
+    assert any("A100/H100 capacity unavailable (round 1/2)" in ln for ln in logs)
+    assert any("allocated H100 runtime (s-h100)" in ln for ln in logs)
+    assert CW._ACTIVE_SESSIONS == [(cc, "s-h100")]
+
+
 def test_archive_and_index_preserves_newer_date_on_backfill(tmp_path):
     from briefing.generate import archive_and_index
 
