@@ -265,7 +265,7 @@
   ],
   "high_mem": true,
   "fallback_local": false,
-  "exec_timeout_s": 10800
+  "exec_timeout_s": 14400
  },
  "audio_loudness": {
   "_comment": "EBU R128 normalisation applied ONCE at final assembly (never per clip, so re-concatenating cannot compound it). Measured before this: the shipped recap sat at -19.1 LUFS with -2.6 dBFS true peak. -16 is podcast norm and leaves headroom; -14 is streaming norm but needs real limiting against that peak. Set enabled=false to ship the raw levels.",
