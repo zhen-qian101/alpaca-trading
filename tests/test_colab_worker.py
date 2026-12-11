@@ -168,10 +168,12 @@ def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
         }
         host_tag = "host2.json:Test Host"
         recorded: list[list[str]] = []
+        exec_calls = 0
 
         def fake_run_colab(
             cc, args, *, timeout=300, stream=False, check=True, on_line=None
         ):
+            nonlocal exec_calls
             recorded.append(list(args))
             sub = args[0]
             if sub == "new":
@@ -200,10 +202,13 @@ def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
             if sub == "exec":
                 assert stream is True
                 assert on_line is not None
-                on_line("COLAB_ARTIFACT_TTS:OVERVIEW")
-                on_line("COLAB_ARTIFACT_TTS:MSFT")
-                on_line("COLAB_ARTIFACT_CLIP:OVERVIEW")
-                raise RuntimeError("VM preempted during MSFT")
+                exec_calls += 1
+                if exec_calls == 1:
+                    on_line("COLAB_ARTIFACT_TTS:OVERVIEW")
+                    on_line("COLAB_ARTIFACT_TTS:MSFT")
+                    on_line("COLAB_ARTIFACT_CLIP:OVERVIEW")
+                    raise RuntimeError("VM preempted during MSFT")
+                raise RuntimeError("VM preempted again during MSFT")
             if sub == "stop":
                 return subprocess.CompletedProcess(args, 0, stdout="stopped", stderr="")
             raise AssertionError(f"unexpected subcommand {args}")
@@ -224,19 +229,22 @@ def test_gpu_fallback_omits_high_mem_on_l4_and_stops_on_mid_batch_error(
             safe_fn=lambda s: s,
             resume=True,
         )
-        # Degrades cleanly to local fallback for MSFT after preemption
+        # Degrades cleanly to local fallback for MSFT after exhausting resume passes
         assert ok is False
+        assert exec_calls == 2
 
-        # 1. Tried A100 (with --high-mem), then A100 (standard), then fell back to L4 (without --high-mem)
+        # 1. Each session attempt tried A100 (with --high-mem), then A100 (standard),
+        #    then fell back to L4 (without --high-mem).
         new_calls = [c for c in recorded if c[0] == "new"]
-        assert len(new_calls) == 3
-        assert "--high-mem" in new_calls[0] and "A100" in new_calls[0]
-        assert "--high-mem" not in new_calls[1] and "A100" in new_calls[1]
-        assert "--high-mem" not in new_calls[2] and "L4" in new_calls[2]
+        assert len(new_calls) == 6
+        for idx in (0, 3):
+            assert "--high-mem" in new_calls[idx] and "A100" in new_calls[idx]
+            assert "--high-mem" not in new_calls[idx + 1] and "A100" in new_calls[idx + 1]
+            assert "--high-mem" not in new_calls[idx + 2] and "L4" in new_calls[idx + 2]
 
-        # 2. Guaranteed teardown: `stop -s <session>` ran in finally!
+        # 2. Guaranteed teardown: `stop -s <session>` ran in finally for every session!
         stop_calls = [c for c in recorded if c[0] == "stop"]
-        assert len(stop_calls) == 1
+        assert len(stop_calls) == 2
         assert CW._ACTIVE_SESSIONS == []
 
         # 3. Incremental persistence: OVERVIEW clip + BOTH WAVs are already cached
@@ -898,5 +906,199 @@ def test_prewarm_retries_transient_exec_websocket_drop_on_same_vm(tmp_path, monk
         assert len(new_calls) == 1  # Reused the exact same Colab VM!
     finally:
         clone_abs.unlink(missing_ok=True)
+
+
+def test_ccfg_decouples_fallback_local_from_local_gpu(monkeypatch):
+    for var in (
+        "BRIEFING_COLAB",
+        "BRIEFING_LOCAL_GPU",
+        "BRIEFING_COLAB_FALLBACK_LOCAL",
+        "BRIEFING_COLAB_ASSEMBLE",
+        "BRIEFING_COLAB_YOUTUBE",
+        "BRIEFING_COLAB_GPU",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cc_omitted = CW.ccfg({"colab": {"enabled": True, "local_gpu": False}})
+    assert cc_omitted["local_gpu"] is False
+    assert cc_omitted["fallback_local"] is False
+    assert cc_omitted["alloc_retries"] == 1
+    assert cc_omitted["alloc_retry_delay_s"] == 45
+
+    cc_explicit = CW.ccfg(
+        {
+            "colab": {
+                "enabled": True,
+                "local_gpu": False,
+                "fallback_local": True,
+                "alloc_retries": 4,
+                "alloc_retry_delay_s": 30,
+            }
+        }
+    )
+    assert cc_explicit["local_gpu"] is False
+    assert cc_explicit["fallback_local"] is True
+    assert cc_explicit["alloc_retries"] == 4
+    assert cc_explicit["alloc_retry_delay_s"] == 30
+
+    monkeypatch.setenv("BRIEFING_COLAB_FALLBACK_LOCAL", "0")
+    cc_override = CW.ccfg(
+        {
+            "colab": {
+                "enabled": True,
+                "local_gpu": False,
+                "fallback_local": True,
+                "alloc_retries": 0,
+                "alloc_retry_delay_s": -5,
+            }
+        }
+    )
+    assert cc_override["fallback_local"] is False
+    assert cc_override["alloc_retries"] == 1
+    assert cc_override["alloc_retry_delay_s"] == 0
+
+
+def test_allocate_session_retries_a100_multiple_rounds_and_falls_back_local(
+    tmp_path, monkeypatch
+):
+    for var in (
+        "BRIEFING_COLAB",
+        "BRIEFING_LOCAL_GPU",
+        "BRIEFING_COLAB_FALLBACK_LOCAL",
+        "BRIEFING_COLAB_GPU",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    _, adc, _, kf, cfg, hostj, clone_abs = _make_setup(tmp_path, monkeypatch)
+    try:
+        cfg["colab"].update(
+            {
+                "gpu": "A100",
+                "fallback_gpus": [],
+                "high_mem": True,
+                "alloc_retries": 3,
+                "alloc_retry_delay_s": 0,
+                "local_gpu": False,
+                "fallback_local": True,
+            }
+        )
+        CW._write_private_json(
+            adc,
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            },
+        )
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir()
+        beat = {"slide": "OVERVIEW", "line": "Markets edged higher.", "mood": "calm"}
+        recorded: list[list[str]] = []
+
+        def fake_run_colab(
+            cc, args, *, timeout=300, stream=False, check=True, on_line=None
+        ):
+            recorded.append(list(args))
+            assert args[0] == "new"
+            return subprocess.CompletedProcess(
+                args,
+                1,
+                stdout="",
+                stderr="capacity for this runtime may be temporarily unavailable",
+            )
+
+        monkeypatch.setattr(CW, "_run_colab", fake_run_colab)
+
+        ok = CW.prewarm_host_clips(
+            scenes=[{"symbol": "OVERVIEW"}],
+            decks={"en": {"OVERVIEW": beat}},
+            langs=["en"],
+            desk_dg=None,
+            tmp=work_tmp,
+            cfg=cfg,
+            day_kf=kf,
+            hostj=hostj,
+            host_path=tmp_path / "host2.json",
+            host_tag="host2.json:Test Host",
+            safe_fn=lambda s: s,
+            resume=True,
+        )
+        assert ok is False
+        assert len(recorded) == 6
+        for idx, call in enumerate(recorded):
+            assert call[0] == "new"
+            assert call[call.index("--gpu") + 1] == "A100"
+            assert "L4" not in call
+            if idx % 2 == 0:
+                assert "--high-mem" in call
+            else:
+                assert "--high-mem" not in call
+        assert CW._ACTIVE_SESSIONS == []
+    finally:
+        clone_abs.unlink(missing_ok=True)
+
+
+def test_archive_and_index_preserves_newer_date_on_backfill(tmp_path):
+    from briefing.generate import archive_and_index
+
+    out_dir = tmp_path / "media"
+    archive_root = tmp_path / "archive"
+    out_dir.mkdir()
+    archive_root.mkdir()
+
+    newer_dir = archive_root / "2026-12-10" / "video"
+    newer_dir.mkdir(parents=True)
+    (newer_dir / "post-market-recap_2026-12-10.mp4").write_bytes(b"mp4-10")
+    (newer_dir / "post-market-recap_2026-12-10_cover.png").write_bytes(b"png-10")
+    (newer_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "date": "2026-12-10",
+                "label": "Post-market recap",
+                "renderer": "h3",
+                "kind": "video",
+                "slot": "video",
+                "briefing_file": "post-market-recap_2026-12-10.mp4",
+                "cover_file": "post-market-recap_2026-12-10_cover.png",
+                "clips": [],
+                "generated_at": "2026-12-11T01:40:00+00:00",
+            }
+        )
+    )
+
+    newer_mp4 = out_dir / "post-market-recap_2026-12-10.mp4"
+    newer_cover = out_dir / "post-market-recap_2026-12-10_cover.png"
+    newer_mp4.write_bytes(b"mp4-10")
+    newer_cover.write_bytes(b"png-10")
+
+    backfill_mp4 = out_dir / "post-market-recap_2026-12-09.mp4"
+    backfill_cover = out_dir / "post-market-recap_2026-12-09_cover.png"
+    backfill_clip = out_dir / "clip_OVERVIEW.mp4"
+    backfill_mp4.write_bytes(b"mp4-09")
+    backfill_cover.write_bytes(b"png-09")
+    backfill_clip.write_bytes(b"clip-09")
+    backfill_meta = {
+        "date": "2026-12-09",
+        "label": "Post-market recap",
+        "renderer": "h3",
+        "briefing_file": backfill_mp4.name,
+        "cover_file": backfill_cover.name,
+        "clips": [],
+        "generated_at": "2026-12-11T02:10:00+00:00",
+    }
+
+    archive_and_index(
+        "2026-12-09", backfill_mp4, [backfill_clip], backfill_meta, out_dir, archive_root
+    )
+
+    assert newer_mp4.is_file()
+    assert newer_cover.is_file()
+    assert (archive_root / "2026-12-09" / "video" / "meta.json").is_file()
+
+    history = json.loads((out_dir / "history.json").read_text())
+    assert history["current"] == "2026-12-10"
+    assert [b["date"] for b in history["briefings"]] == ["2026-12-10", "2026-12-09"]
+
 
 

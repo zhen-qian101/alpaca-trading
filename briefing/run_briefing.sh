@@ -34,6 +34,16 @@ fi
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 conda activate "$ENV_NAME"
 
+LOCK_FILE="${BRIEFING_LOCK_FILE:-${ALPACA_DATA_DIR:-/mnt/sandisk/alpaca}/briefings/.render.lock}"
+if ! mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || ! exec 9>"$LOCK_FILE" 2>/dev/null; then
+  LOCK_FILE="/tmp/alpaca-briefing.lock"
+  exec 9>"$LOCK_FILE"
+fi
+if ! flock -n 9; then
+  echo "[$(date -u +%FT%TZ)] waiting for active briefing render lock ($LOCK_FILE) ..."
+  flock 9
+fi
+
 echo "[$(date -u +%FT%TZ)] rendering briefing (env=$ENV_NAME)"
 # -u: block-buffered stdout has hidden two crashes and stalled a monitor
 python -u -m briefing.generate "$@"
@@ -55,8 +65,12 @@ python -u -m briefing.generate "$@"
 # video id is recorded in meta.json.
 if [[ "${BRIEFING_PUBLISH:-0}" == "1" ]]; then
   echo "[$(date -u +%FT%TZ)] publishing to YouTube"
-  if ! python -m briefing.publish_youtube publish \
-        --latest --kind "${BRIEFING_PUBLISH_KIND:-slideshow}" --lang en; then
+  if [[ -n "${BRIEFING_PUBLISH_DATE:-}" ]]; then
+    PUB_ARGS=(--date "$BRIEFING_PUBLISH_DATE" --slot "${BRIEFING_PUBLISH_SLOT:-video}" --lang en)
+  else
+    PUB_ARGS=(--latest --kind "${BRIEFING_PUBLISH_KIND:-slideshow}" --lang en)
+  fi
+  if ! python -m briefing.publish_youtube publish "${PUB_ARGS[@]}"; then
     echo "[$(date -u +%FT%TZ)] WARNING: YouTube publish failed (render is fine; retry with --latest)" >&2
   fi
 fi

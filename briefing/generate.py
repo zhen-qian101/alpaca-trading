@@ -1442,16 +1442,24 @@ def archive_and_index(date: str, briefing: Path, clip_paths: list[Path],
     (day_dir / "meta.json").write_text(json.dumps(
         {**meta, "kind": briefing_kind(meta), "slot": slot}, indent=2))
 
-    # out_dir is now just a staging area (the dashboard plays from /archive); keep
-    # only the current date's full briefing there to avoid unbounded growth.
-    for f in [*out_dir.glob("*.mp4"), *out_dir.glob("*.png")]:
-        # clip_*.mp4 belongs to the CURRENT render and is archived from here —
-        # pruning it was a real bug once. Editions are named <slug>_<date>.
-        if f.name.startswith("clip_") or date in f.name:
-            continue
-        f.unlink()
+    dated = sorted(
+        p.name for p in archive_root.iterdir()
+        if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name)
+    ) if archive_root.is_dir() else []
+    newest_date = max([date, *dated])
 
-    rebuild_history(archive_root, out_dir, current=date)
+    # out_dir is now just a staging area (the dashboard plays from /archive); keep
+    # only the newest date's full briefing there to avoid unbounded growth or
+    # pruning a newer date during an older backfill.
+    if date == newest_date:
+        for f in [*out_dir.glob("*.mp4"), *out_dir.glob("*.png")]:
+            # clip_*.mp4 belongs to the CURRENT render and is archived from here —
+            # pruning it was a real bug once. Editions are named <slug>_<date>.
+            if f.name.startswith("clip_") or date in f.name:
+                continue
+            f.unlink()
+
+    rebuild_history(archive_root, out_dir, current=newest_date)
 
 
 # --------------------------------------------------------------------------
@@ -1718,9 +1726,12 @@ def main() -> None:
             # per-clip mood keyframes retired). The writer's mood still shapes
             # the composer's performance text — just not the opening frame.
             day_kf = HB.day_keyframe(date, hostj)
+            colab_attempted = False
+            local_fallback_active = False
             from . import colab_worker as CW
             cc_cfg = CW.ccfg(cfg)
             if cc_cfg["enabled"] and cc_cfg["assemble"] and langs == ["en"]:
+                colab_attempted = True
                 slot_slug = briefing_slot({"renderer": None, "label": args.label})
                 draft_clips: list[dict] = []
                 for sc in scenes:
@@ -1832,12 +1843,17 @@ def main() -> None:
                     used_director = any(sc.get("director") for sc in scenes)
                     colab_assembled = True
 
-            if not colab_assembled:
+            if not colab_assembled and not colab_attempted:
                 CW.prewarm_host_clips(
                     scenes=scenes, decks=decks, langs=langs, desk_dg=desk_dg,
                     tmp=tmp, cfg=cfg, day_kf=day_kf, hostj=hostj,
                     host_path=host_path, host_tag=host_tag,
                     safe_fn=_safe, resume=resume)
+            if not colab_assembled and colab_attempted and cc_cfg["fallback_local"]:
+                print("  [colab] activating local RTX 5090 fallback for this run …")
+                os.environ["BRIEFING_LOCAL_GPU"] = "1"
+                cfg = {**cfg, "colab": {**(cfg.get("colab") or {}), "local_gpu": True}}
+                local_fallback_active = True
             for sc in scenes if not colab_assembled else []:
                 sym = sc["symbol"]
                 sc["host"] = {}
@@ -2006,6 +2022,12 @@ def main() -> None:
                                                     else headline_text(sc["note"]))})
             print(f"  [concat] {len(clip_paths)} clip(s) -> {briefing.name}")
             concat_clips(clip_paths, briefing, cfg)
+            if local_fallback_active:
+                try:
+                    from . import h3 as _H3
+                    _H3.stop_server(cfg)
+                except Exception:  # noqa: BLE001
+                    pass
             used_images = any(v.get("bg") for v in images.values())
             used_director = any(sc.get("director") for sc in scenes)
 
@@ -2141,14 +2163,20 @@ def main() -> None:
     if colab_youtube:
         meta["youtube"] = colab_youtube
     # manifest.json = latest only (kept for compatibility); history.json = full list.
-    (out_dir / "manifest.json").write_text(json.dumps(
-        {**meta, "briefing": f"/media/{briefing.name}",
-         **({"briefing_zh": f"/media/{briefing_zh.name}"} if briefing_zh.exists() else {}),
-         **({"cover": f"/media/{cover.name}"} if cover.exists() else {}),
-         **({"cover_zh": f"/media/{cover_zh.name}"} if cover_zh.exists() else {}),
-         "clips": [{**c, "file": f"/media/{c['clip_file']}",
-                    **({"file_zh": f"/media/{c['clip_file_zh']}"} if c.get("clip_file_zh") else {})}
-                   for c in clips_meta]}, indent=2))
+    existing_dates = (
+        [p.name for p in archive_root.iterdir()
+         if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name)]
+        if archive_root.is_dir() else []
+    )
+    if date >= max([date, *existing_dates]):
+        (out_dir / "manifest.json").write_text(json.dumps(
+            {**meta, "briefing": f"/media/{briefing.name}",
+             **({"briefing_zh": f"/media/{briefing_zh.name}"} if briefing_zh.exists() else {}),
+             **({"cover": f"/media/{cover.name}"} if cover.exists() else {}),
+             **({"cover_zh": f"/media/{cover_zh.name}"} if cover_zh.exists() else {}),
+             "clips": [{**c, "file": f"/media/{c['clip_file']}",
+                        **({"file_zh": f"/media/{c['clip_file_zh']}"} if c.get("clip_file_zh") else {})}
+                       for c in clips_meta]}, indent=2))
 
     print(f"  [archive] -> {archive_root / date}")
     archive_and_index(date, briefing, clip_paths, meta, out_dir, archive_root)
