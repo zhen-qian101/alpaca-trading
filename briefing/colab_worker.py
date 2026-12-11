@@ -738,7 +738,7 @@ def _allocate_session(
         last_round_errors = round_errors
         if round_idx < max_rounds:
             log(
-                f"  [colab] {cc['gpu']} capacity unavailable "
+                f"  [colab] {'/'.join(gpu_order)} capacity unavailable "
                 f"(round {round_idx}/{max_rounds}) — retrying in {delay_s}s …"
             )
             if delay_s > 0:
