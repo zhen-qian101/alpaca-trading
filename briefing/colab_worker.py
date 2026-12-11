@@ -496,8 +496,11 @@ def ccfg(cfg: dict | None = None) -> dict:
         local_gpu = env_lg.strip().lower() not in ("0", "false", "no", "off")
     else:
         local_gpu = bool(raw.get("local_gpu", True))
-    if "fallback_local" in raw:
-        fallback_local = bool(raw.get("fallback_local")) and local_gpu
+    env_fl = os.environ.get("BRIEFING_COLAB_FALLBACK_LOCAL")
+    if env_fl is not None:
+        fallback_local = env_fl.strip().lower() not in ("0", "false", "no", "off")
+    elif "fallback_local" in raw:
+        fallback_local = bool(raw.get("fallback_local"))
     else:
         fallback_local = local_gpu
     env_asm = os.environ.get("BRIEFING_COLAB_ASSEMBLE")
@@ -531,6 +534,8 @@ def ccfg(cfg: dict | None = None) -> dict:
             str(g).strip().upper() for g in raw.get("fallback_gpus", []) if g
         ],
         "high_mem": bool(raw.get("high_mem", True)),
+        "alloc_retries": max(1, int(raw.get("alloc_retries", 1))),
+        "alloc_retry_delay_s": max(0, int(raw.get("alloc_retry_delay_s", 45))),
         "fallback_local": fallback_local,
         "exec_timeout_s": int(raw.get("exec_timeout_s", 14400)),
     }
@@ -711,22 +716,34 @@ def _allocate_session(
         if gpu != "T4":
             attempts.append((gpu, False))
 
-    errors: list[str] = []
-    for gpu, hi in attempts:
-        args = ["new", "-s", session_name, "--gpu", gpu]
-        if hi:
-            args.append("--high-mem")
-        shape = f"{gpu} (high-mem)" if hi else gpu
-        log(f"  [colab] requesting {shape} runtime ({session_name}) …")
-        proc = _run_colab(cc, args, timeout=240, check=False)
-        if proc.returncode == 0:
-            _ACTIVE_SESSIONS.append((cc, session_name))
-            log(f"  [colab] allocated {shape} runtime ({session_name})")
-            return gpu
-        detail = (proc.stderr.strip() or proc.stdout.strip())[-300:]
-        errors.append(f"{shape}: exit {proc.returncode} ({detail})")
-        log(f"  [colab] {shape} unavailable: {detail}")
-    raise RuntimeError("no Colab GPU available — " + "; ".join(errors))
+    max_rounds = max(1, int(cc.get("alloc_retries", 1)))
+    delay_s = max(0, int(cc.get("alloc_retry_delay_s", 45)))
+    last_round_errors: list[str] = []
+    for round_idx in range(1, max_rounds + 1):
+        round_errors: list[str] = []
+        for gpu, hi in attempts:
+            args = ["new", "-s", session_name, "--gpu", gpu]
+            if hi:
+                args.append("--high-mem")
+            shape = f"{gpu} (high-mem)" if hi else gpu
+            log(f"  [colab] requesting {shape} runtime ({session_name}) …")
+            proc = _run_colab(cc, args, timeout=240, check=False)
+            if proc.returncode == 0:
+                _ACTIVE_SESSIONS.append((cc, session_name))
+                log(f"  [colab] allocated {shape} runtime ({session_name})")
+                return gpu
+            detail = (proc.stderr.strip() or proc.stdout.strip())[-300:]
+            round_errors.append(f"{shape}: exit {proc.returncode} ({detail})")
+            log(f"  [colab] {shape} unavailable: {detail}")
+        last_round_errors = round_errors
+        if round_idx < max_rounds:
+            log(
+                f"  [colab] {cc['gpu']} capacity unavailable "
+                f"(round {round_idx}/{max_rounds}) — retrying in {delay_s}s …"
+            )
+            if delay_s > 0:
+                time.sleep(delay_s)
+    raise RuntimeError("no Colab GPU available — " + "; ".join(last_round_errors))
 
 
 def _atomic_download(cc: dict, session_name: str, remote_path: str, dest: Path) -> None:
@@ -1416,9 +1433,8 @@ def prewarm_host_clips(
             return False
         raise SystemExit(f"  [colab] {msg}")
 
-    # When the local GPU is retired (`fallback_local=False`), allow up to two
-    # fresh-VM resume passes if a Colab session is preempted partway through a batch.
-    max_sessions = 1 if cc["fallback_local"] else 3
+    # Allow fresh-VM resume passes if a Colab session is preempted partway through a batch.
+    max_sessions = 2 if cc["fallback_local"] else 3
     last_exc: Exception | None = None
     for attempt in range(1, max_sessions + 1):
         if attempt > 1:
@@ -1779,6 +1795,10 @@ def prewarm_host_clips(
             return True
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
+            if not allocated:
+                # _allocate_session already exhausted all alloc_retries rounds;
+                # don't repeat them across max_sessions.
+                break
             if attempt < max_sessions:
                 log(
                     f"  [colab] WARNING: session {attempt}/{max_sessions} interrupted "
