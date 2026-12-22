@@ -37,6 +37,13 @@ async function renderAt(path: string) {
   const utils = render(<App />)
   // Wait for the data to load (or fail) before asserting.
   await waitFor(() => expect(screen.queryByText(/Loading the latest published figures/)).not.toBeInTheDocument())
+  // waitFor resolves after setTimeout(0), which in Node can beat React
+  // scheduler's setImmediate(flushPassiveEffects) under load. Drain any
+  // pending passive effects (e.g. LedgerTable's resize/scroll listeners)
+  // before returning.
+  await act(async () => {
+    await Promise.resolve()
+  })
   return utils
 }
 
